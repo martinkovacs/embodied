@@ -91,6 +91,10 @@ class Piece:
     conf: float | None = None           # YOLO's confidence, for a piece YOLO found
 
 
+class BadCalibration(RuntimeError):
+    """A calibration a camera's top view can't be made from: it puts none of the table in the camera's sight."""
+
+
 class TopView:
     """Remap a camera image onto the table plane at height z_mm (table frame, z up)."""
 
@@ -105,6 +109,9 @@ class TopView:
         self.x0, self.y1 = x0, y1
         xs = np.arange(x0, x1, 1 / ppm)
         ys = np.arange(y1, y0, -1 / ppm)  # image rows go down = table y decreasing, so the view isn't mirrored
+        if len(xs) < 2 or len(ys) < 2:
+            raise BadCalibration(f"the camera sees none of the table (x {x0:.0f} to {x1:.0f} mm, y {y0:.0f} to "
+                                 f"{y1:.0f} mm)")
         gx, gy = np.meshgrid(xs, ys)
         pts = np.stack([gx, gy, np.full_like(gx, z_mm)], -1).reshape(-1, 3)
         self.maps = self.project(pts).reshape(len(ys), len(xs), 2).astype(np.float32)
@@ -120,6 +127,8 @@ class TopView:
         ok = d[:, 2] < -1e-6
         s = (self.z - origin[2]) / d[ok, 2]
         p = origin[:2] + s[:, None] * d[ok, :2]
+        if not len(p):
+            raise BadCalibration("the camera looks away from the table: every ray along the image border points up")
         p = np.clip(p, -limit, limit)
         return p[:, 0].min(), p[:, 0].max(), p[:, 1].min(), p[:, 1].max()
 
@@ -683,7 +692,10 @@ def view_from_calib(calib, camera="left", table_offset_mm=0.0, ppm=2.0):
         from stereo_calib import StereoCalib
         calib = StereoCalib.load(calib)
     cam, T = camera_table_pose(calib, camera)
-    return TopView(cam.K, cam.dist, T, z_mm=PIECE_H_MM - table_offset_mm, ppm=ppm, image_size=cam.image_size)
+    try:
+        return TopView(cam.K, cam.dist, T, z_mm=PIECE_H_MM - table_offset_mm, ppm=ppm, image_size=cam.image_size)
+    except BadCalibration as e:
+        raise BadCalibration(f"{camera} camera: {e}. The calibration is off: calibrate again") from None
 
 
 def matched_pieces(calib, left_pieces, right_pieces, max_mm=DEFAULT_PARAMS["match_mm"], max_dz=0.8 * PIECE_H_MM):

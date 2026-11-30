@@ -150,6 +150,7 @@ class Engine:
         self.calib = sc.StereoCalib.load(self.calib_file) if self.calib_file.exists() else None
         self.calib_id = 0                   # bumps whenever the calibration changes
         self.views = None
+        self.views_error = None             # why the calibration gives no top views (_build_views)
         self.result = None                  # the last calibration's numbers, see calibrate()
         self.params = pieces.load_params(self.params_file)
         self.params_id = 0                  # bumps whenever the thresholds change
@@ -377,6 +378,8 @@ class Engine:
             return "loading captures…", "grey"
         if self.calib is None or self.calib.T_left_table is None:
             return "not calibrated", "grey"
+        if self.views_error:
+            return "calibration is off: calibrate again", "negative"
         r = self.result
         if r is not None and r["check"] is not None:
             full = all(r["lens"][s][0] == "full" for s in SIDES)
@@ -385,12 +388,18 @@ class Engine:
         return ("calibrated", "positive") if full else (f"rough: under {sc.FULL_MODEL_VIEWS} lens views", "warning")
 
     def _build_views(self):
-        views = None
+        """The top views from the calibration. A calibration they can't be made from (views_error says why) leaves
+        none, as without a calibration: the app still opens, so the cameras can be calibrated again."""
+        views = err = None
         if self.calib is not None and self.calib.T_left_table is not None:
             b = float(self.settings["board_mm"])
-            views = tuple(pieces.view_from_calib(self.calib, side, b) for side in SIDES)
+            try:
+                views = tuple(pieces.view_from_calib(self.calib, side, b) for side in SIDES)
+            except pieces.BadCalibration as e:
+                err = str(e)
+                print(f"WARNING: {self.calib_file}: {err}", flush=True)
         with self.lock:
-            self.views = views
+            self.views, self.views_error = views, err
 
     def board_outline(self):
         """The board's four outer inner corners in the table frame, mm (4, 2): where the left camera saw them in the
