@@ -14,7 +14,6 @@ Usage:
 import argparse
 import copy
 import json
-import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -46,17 +45,9 @@ COLORS = {
 # rim_band: how far from the expected radius (share of it) an edge may lie and still count as the rim.
 # size: scales the piece radius the detector looks for (a top that looks bigger or smaller than 35 mm in the top view).
 # max_dz_mm: how far from the top-face height the two cameras' sighting may triangulate and still be a piece.
-# yolo: the trained model finds the pieces and the circle fit places them (yolo_fit); on by default since on the lab
-# snapshot of 2026-11-24 it found exactly the 6 pieces in both cameras at every setting tried, the colour detector
-# only at one (and 7 to 39 with these colours). yolo_conf: YOLO boxes less confident than this are dropped.
 DEFAULT_PARAMS = {"colors": COLORS, "min_fill": 0.55, "min_rim": 0.6, "max_around": 0.9, "match_mm": 20.0,
-                  "edge_pct": 90.0, "mask_edges": True, "rim_band": 0.12, "size": 1.0, "max_dz_mm": 0.8 * PIECE_H_MM,
-                  "yolo": True, "yolo_conf": 0.5}
-FLOAT_PARAMS = ("min_fill", "min_rim", "max_around", "match_mm", "edge_pct", "rim_band", "size", "max_dz_mm",
-                "yolo_conf")
-YOLO = None     # the yolo_pieces.Detector detect_pieces uses with params["yolo"]; made on first use
-YOLO_ERROR = None   # why YOLO can't run here (no ultralytics, no model): the colour detector stands in
-_YOLO_LOCK = threading.Lock()   # the runner detects both cameras at once: one model, not one per thread
+                  "edge_pct": 90.0, "mask_edges": True, "rim_band": 0.12, "size": 1.0, "max_dz_mm": 0.8 * PIECE_H_MM}
+FLOAT_PARAMS = ("min_fill", "min_rim", "max_around", "match_mm", "edge_pct", "rim_band", "size", "max_dz_mm")
 DRAW = {"red": (0, 0, 255), "blue": (255, 0, 0), "green": (0, 180, 0)}
 
 
@@ -69,9 +60,8 @@ def load_params(path=None):
             if name in params["colors"]:
                 params["colors"][name] |= {k: tuple(v) if k == "h" else v for k, v in c.items() if k in ("h", "s", "v")}
         params |= {k: float(saved[k]) for k in FLOAT_PARAMS if k in saved}
-        for k in ("mask_edges", "yolo"):
-            if k in saved:
-                params[k] = bool(saved[k])
+        if "mask_edges" in saved:
+            params["mask_edges"] = bool(saved["mask_edges"])
     return params
 
 
@@ -88,7 +78,6 @@ class Piece:
     rim: float                          # fraction of the rim with a matching edge
     fill: float                         # fraction of the top disk with the piece colour
     around: float = 0.0                 # fraction of a ring just outside the top with the piece colour
-    conf: float | None = None           # YOLO's confidence, for a piece YOLO found
 
 
 class BadCalibration(RuntimeError):
@@ -327,14 +316,13 @@ def rim_hits(edges, xs, ys, r_px, rim_band):
 
 
 def detect(bgr, r_px, colors=COLORS, min_rim=0.6, min_fill=0.55, hough_votes=None, smear=None, rejected=None,
-           max_around=0.9, edge_pct=90.0, mask_edges=True, rim_band=0.12, probe=None, probes=None):
+           max_around=0.9, edge_pct=90.0, mask_edges=True, rim_band=0.12, probe=None):
     """Find top-face circles of radius r_px. Returns [(color, u, v, rim, fill)].
 
     edge_pct, mask_edges, rim_band: what counts as the rim (DEFAULT_PARAMS).
     probe: (u, v) instead of searching the whole image: the best circle near there, whatever its scores, as
     (color, u, v, rim, fill, around, brightness, edge threshold), or None where there is no colour at all. For
-    telling why a piece isn't found. probes: [(u, v), ...] instead: a list of those, one per point, from one pass
-    over the image (yolo_fit: every box of a colour at once).
+    telling why a piece isn't found.
 
     smear(u, v) -> (du, dv): where a piece's side shows in this image (TopView.smear). Without it, a candidate on
     the side of a piece seen at an angle can survive as a second detection of the same piece.
@@ -366,27 +354,24 @@ def detect(bgr, r_px, colors=COLORS, min_rim=0.6, min_fill=0.55, hough_votes=Non
     bright = cv2.filter2D(cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)[..., 2].astype(np.float32) / 255, -1, inner,
                           borderType=cv2.BORDER_CONSTANT)
 
+    # Candidates: colour-disk peaks + fixed-radius Hough on the grey image.
+    cands = []
+    for f in fills.values():
+        peaks = ((f >= cv2.dilate(f, _disk(0.3 * r_px))) & (f >= min_fill)).astype(np.uint8)
+        # one candidate per peak region (flat plateaus, e.g. a white table, would give millions of pixels)
+        n, _, stats, centroids = cv2.connectedComponentsWithStats(peaks)
+        cands += [tuple(c) for c, st in zip(centroids[1:], stats[1:]) if st[cv2.CC_STAT_AREA] < (2 * r_px) ** 2]
+    circles = cv2.HoughCircles(gray, cv2.HOUGH_GRADIENT, dp=1, minDist=0.5 * r_px, param1=60,
+                               param2=hough_votes or max(8, int(0.5 * r_px)),
+                               minRadius=int(r_px * 0.9), maxRadius=int(np.ceil(r_px * 1.1)))
+    if circles is not None:
+        cands += [(float(x), float(y)) for x, y, _ in circles[0]]
+    cands += rim_votes(gx, gy, mag, edge_thr, r_px, min_rim)
+    # candidates this close end up at the same top face after the grid search: refine one of them
+    cell = max(r_px / 3, 1.0)
+    cands = list({(round(x / cell), round(y / cell)): (x, y) for x, y in cands}.values())
     if probe is not None:
-        probes = [probe]
-    if probes is None:
-        # Candidates: colour-disk peaks + fixed-radius Hough on the grey image.
-        cands = []
-        for f in fills.values():
-            peaks = ((f >= cv2.dilate(f, _disk(0.3 * r_px))) & (f >= min_fill)).astype(np.uint8)
-            # one candidate per peak region (flat plateaus, e.g. a white table, would give millions of pixels)
-            n, _, stats, centroids = cv2.connectedComponentsWithStats(peaks)
-            cands += [tuple(c) for c, st in zip(centroids[1:], stats[1:]) if st[cv2.CC_STAT_AREA] < (2 * r_px) ** 2]
-        circles = cv2.HoughCircles(gray, cv2.HOUGH_GRADIENT, dp=1, minDist=0.5 * r_px, param1=60,
-                                   param2=hough_votes or max(8, int(0.5 * r_px)),
-                                   minRadius=int(r_px * 0.9), maxRadius=int(np.ceil(r_px * 1.1)))
-        if circles is not None:
-            cands += [(float(x), float(y)) for x, y, _ in circles[0]]
-        cands += rim_votes(gx, gy, mag, edge_thr, r_px, min_rim)
-        # candidates this close end up at the same top face after the grid search: refine one of them
-        cell = max(r_px / 3, 1.0)
-        cands = list({(round(x / cell), round(y / cell)): (x, y) for x, y in cands}.values())
-    else:   # probing: only those points, none of the searches above
-        cands = [tuple(map(float, q)) for q in probes]
+        cands = [tuple(map(float, probe))]
 
     # Score = rim * fill * brightness. Rim: on how many of 72 rays around the circle there is an edge
     # with a radial gradient. Each candidate is refined by a grid search within +-r, because Hough and
@@ -415,11 +400,11 @@ def detect(bgr, r_px, colors=COLORS, min_rim=0.6, min_fill=0.55, hough_votes=Non
     reach = int(np.ceil(r_px + r_px / 8)) + 1
     best_fill = cv2.dilate(fill_stack.max(0), np.ones((2 * reach + 1, 2 * reach + 1), np.uint8))
     need_fill = min(min_fill, 0.4)
-    results, probed = [], []
+    results = []
     for x, y in cands:
         if best_fill[min(max(int(round(y)), 0), h - 1), min(max(int(round(x)), 0), w - 1)] < need_fill:
-            if probes is not None:
-                probed.append(None)
+            if probe is not None:
+                return None
             continue
         for ox, oy in (coarse, fine):  # coarse search within +-r, then fine within +-r/8
             xs, ys = x + ox, y + oy
@@ -429,10 +414,9 @@ def detect(bgr, r_px, colors=COLORS, min_rim=0.6, min_fill=0.55, hough_votes=Non
             k = int(s.argmax()) if s.max() > 0 else int(raw.argmax())   # nothing passes yet: follow the best try
             x, y = xs[k], ys[k]
         name = names[ci[k]]
-        if probes is not None:
-            probed.append((name, float(x), float(y), float(rim[k]), float(fill[k]), around_at(name, x, y),
-                           float(br[k]), edge_thr))
-            continue
+        if probe is not None:
+            return (name, float(x), float(y), float(rim[k]), float(fill[k]), around_at(name, x, y), float(br[k]),
+                    edge_thr)
         if s[k] <= 0 and (rejected is None or fill[k] < 0.4 or rim[k] < 0.3):
             continue        # neither a piece nor a near miss: no need for its surround
         around = around_at(name, x, y)
@@ -440,8 +424,6 @@ def detect(bgr, r_px, colors=COLORS, min_rim=0.6, min_fill=0.55, hough_votes=Non
             results.append((name, float(x), float(y), float(rim[k]), float(fill[k]), float(br[k])))
         elif rejected is not None and fill[k] >= 0.4 and rim[k] >= 0.3:   # roughly piece-like only
             rejected.append((name, float(x), float(y), float(rim[k]), float(fill[k]), around, float(raw[k])))
-    if probes is not None:
-        return probed[0] if probe is not None else probed
 
     # Non-max suppression, best score first: one detection per piece. A candidate on the same piece as a kept one
     # (same_piece) is dropped, unless it lies further from the camera along the side band and scores at least half
@@ -480,76 +462,14 @@ def detect_pieces(img, view: TopView | None = None, radius_px=None, params=None,
         return [Piece(c, (u, v), (u, v), None, rim, fill) for c, u, v, rim, fill in found]
     top = view.warp(img) if top is None else top
 
-    def piece(c, u, v, rim, fill, around=0.0, conf=None):
+    def piece(c, u, v, rim, fill, around=0.0):
         x, y = view.view_to_table(u, v)
         iu, iv = view.project([[x, y, view.z]])[0]
-        return Piece(c, (u, v), (float(iu), float(iv)), (x, y, view.z), rim, fill, around, conf)
-    r_px = PIECE_D_MM / 2 * view.ppm * size_of(params)
-    if (DEFAULT_PARAMS | (params or {}))["yolo"]:
-        res = yolo_fit(img, top, view, r_px, params, kw)
-        if res is not None:
-            found, low = res
-            if rejected is not None:
-                rejected += [piece(*m) for m in low]
-            return [piece(*f) for f in found]
-    found = detect(top, r_px, smear=view.smear, rejected=misses, **kw)
+        return Piece(c, (u, v), (float(iu), float(iv)), (x, y, view.z), rim, fill, around)
+    found = detect(top, PIECE_D_MM / 2 * view.ppm * size_of(params), smear=view.smear, rejected=misses, **kw)
     if rejected is not None:
         rejected += [piece(*m) for m in misses]
     return [piece(*f) for f in found]
-
-
-def yolo_fit(img, top, view: TopView, r_px, params, kw):
-    """YOLO finds the pieces and their colours in the camera image; the circle fit (detect's probe) then puts each
-    on its top face in the top view, so the position is as exact as the colour detector's. A box whose colour can't
-    be fitted keeps the YOLO estimate (rim and fill 0), and so does the second of two boxes whose fits land on the same
-    piece (two touching pieces of one colour). Returns (found, near misses) as [(color, u, v, rim, fill, around,
-    conf)] in top-view pixels: near misses are boxes YOLO found with less than yolo_conf but more than half of it.
-    None where YOLO can't run (YOLO_ERROR says why; the caller uses the colour detector)."""
-    global YOLO, YOLO_ERROR
-    p = DEFAULT_PARAMS | (params or {})
-    conf = p["yolo_conf"]
-    with _YOLO_LOCK:
-        if YOLO_ERROR is not None:
-            return None
-        if YOLO is None:
-            import yolo_pieces      # here: ultralytics (torch) loads only when YOLO is switched on
-            YOLO = yolo_pieces.Detector()
-    try:
-        boxes = YOLO.detect([img], conf / 2)[0]
-    except (ImportError, RuntimeError, FileNotFoundError) as e:     # not installed, no model: not a bad picture
-        with _YOLO_LOCK:
-            if YOLO_ERROR is None:
-                YOLO_ERROR = str(e)
-                print(f"YOLO can't run, using the colour detector: {e}", flush=True)
-        return None
-    found, low, starts = [], [], []
-    for b in boxes:
-        x1, y1, x2, y2 = b.xyxy
-        # the box holds top and side; the top face's centre is about a quarter of the box height down from its top
-        # (0.2 seen from 30 degrees above the table, 0.33 from 60): the fit searches +-r around it anyway
-        u, v = view.image_to_view((x1 + x2) / 2, y1 + 0.25 * (y2 - y1))
-        if not (0 <= u < top.shape[1] and 0 <= v < top.shape[0]):
-            continue        # off the table the top view covers: pieces in the background, or above the horizon
-        starts.append((b, (float(u), float(v))))
-    hits = {}       # one pass over the top view per colour (the edges and masks are most of the time), not per box
-    for c in {b.color for b, _ in starts}:
-        mine = [i for i, (b, _) in enumerate(starts) if b.color == c]
-        res = detect(top, r_px, **(kw | {"colors": {c: p["colors"][c]}}), smear=view.smear,
-                     probes=[starts[i][1] for i in mine])
-        hits |= dict(zip(mine, res))
-    for i, (b, (u, v)) in enumerate(starts):
-        hit = hits[i]
-        r = (b.color, *hit[1:5], 0.0, b.conf) if hit else (b.color, u, v, 0.0, 0.0, 0.0, b.conf)
-        (found if b.conf >= conf else low).append((r, (u, v)))
-    # two fits on one piece: the box that started nearer the fit keeps it, the other its own YOLO estimate
-    for i in range(len(found)):
-        for j in range(i + 1, len(found)):
-            (a, sa), (b, sb) = found[i], found[j]
-            if a[0] == b[0] and np.hypot(a[1] - b[1], a[2] - b[2]) < 1.4 * r_px:
-                k = j if np.hypot(sb[0] - b[1], sb[1] - b[2]) >= np.hypot(sa[0] - a[1], sa[1] - a[2]) else i
-                r, s = found[k]
-                found[k] = ((r[0], *s, 0.0, 0.0, 0.0, r[6]), s)
-    return [r for r, _ in found], [r for r, _ in low]
 
 
 def detect_kwargs(params):
@@ -588,8 +508,7 @@ def draw_misses(vis, misses, view: TopView):
         x, y, z = p.table_mm
         ring = view.project(np.c_[x + PIECE_D_MM / 2 * np.cos(ang), y + PIECE_D_MM / 2 * np.sin(ang), np.full(32, z)])
         cv2.polylines(vis, [ring.round().astype(np.int32)], True, (170, 170, 170), 1, cv2.LINE_AA)
-        label = (f"{p.color}? rim {p.rim:.2f} fill {p.fill:.2f} around {p.around:.2f}" if p.conf is None else
-                 f"{p.color}? YOLO conf {p.conf:.2f}")
+        label = f"{p.color}? rim {p.rim:.2f} fill {p.fill:.2f} around {p.around:.2f}"
         at = (int(ring[:, 0].min()), int(ring[:, 1].max()) + 14)
         cv2.putText(vis, label, at, cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 3, cv2.LINE_AA)
         cv2.putText(vis, label, at, cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1, cv2.LINE_AA)
