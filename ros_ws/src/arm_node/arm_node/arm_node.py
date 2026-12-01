@@ -23,6 +23,7 @@ from arm_node.kinematics import (GRASP_Z, HOME, LIFT, PLACE_Z, SHOW, jog, rest_m
 JOINTS = ["joint1", "joint2", "joint3", "joint4"]
 OPEN, CLOSED = 0.019, -0.01
 GRIP_PIECE = -0.003             # a pick closes to the piece, not to CLOSED: measure in the lab
+GRIP_SLACK = 0.005              # m: a gripper reading further outside CLOSED..OPEN is a motor turn off: refused
 EMPTY_MARGIN = 0.0002           # closed this near GRIP_PIECE = nothing in the gripper (a held piece stops ~0.5 mm short)
 MAX_SPEED = 0.6                 # rad/s, for the joint that moves most
 AIR_SPEED = 0.25                # rad/s, the same for dry runs and hovers
@@ -72,6 +73,7 @@ class ArmNode(Node):
         self.status = self.create_publisher(String, "/arm/status", 10)
         self.q = None                   # current arm joints, from /joint_states
         self.q_at = None                # time.monotonic() when the last valid q came in
+        self.grip_at = None             # the gripper joint, m, from /joint_states
         self.table_z = 0.0              # z of the table surface at the last pick/place spot
         self.op_xy = None               # (x, y) of the running (or last interrupted) pick/place: the lift home
         self.goal = None                # running controller goal, cancelled by stop
@@ -85,6 +87,8 @@ class ArmNode(Node):
 
     def on_joints(self, msg):
         pos = dict(zip(msg.name, msg.position))
+        if "gripper_left_joint" in pos:
+            self.grip_at = pos["gripper_left_joint"]
         if not any(j in pos for j in JOINTS):
             return
         if all(j in pos and isfinite(pos[j]) for j in JOINTS):
@@ -313,6 +317,15 @@ class ArmNode(Node):
                                "switch the arm's power off and on, then restart ./lab.sh arm")
 
     async def grip(self, position):
+        g = self.grip_at
+        if g is None:
+            raise RuntimeError("no gripper position on /joint_states yet")
+        if not (isfinite(g) and CLOSED - GRIP_SLACK <= g <= OPEN + GRIP_SLACK):
+            raise RuntimeError(
+                f"the gripper reads {g * 1000:.0f} mm, outside its "
+                f"{CLOSED * 1000:.0f} to {OPEN * 1000:.0f} mm: switched on with the gripper open, it reads a whole "
+                "motor turn off (arm_node/gripper.py). Hold the arm, stop ./lab.sh arm, switch the arm off, close "
+                "the gripper by hand, switch on, start again")
         goal = GripperCommand.Goal()
         goal.command.position = position
         res = await self.send(self.gripper, goal, GRIP_RESULT_S, "gripper goal")

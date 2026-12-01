@@ -64,7 +64,9 @@ missing, run the command it prints (or ask the lab staff), then run `./lab.sh se
 
 ## 2. Start the arm (T1)
 
-1. Plug in the arm and turn on its power. Plug in both cameras too.
+1. **Close the gripper by hand**, then plug in the arm and turn on its power. Plug in both cameras too. (Switched on
+   more than about half open, the gripper reads a whole motor turn off and `arm_node` refuses to move it: see
+   *The lab gripper* below.)
 2. Clear the table around the arm: no pieces, cables or hands within its reach.
 3. In **T1**:
 
@@ -253,6 +255,15 @@ not be 0. Overlapping zones are refused. The Auto tab uses the zones as shown, s
    pieces answered into another colour's zone get sorted again. After an error or Pause, **Start** carries on.
    Each run is logged to `logs/auto_<date>_<time>.jsonl` (picks, questions, answers with reaction time, places).
 
+**The lab gripper is assembled mirrored to ROBOTIS' design.** Opening turns its motor (ID 15) the other way, over a
+different range, so with ROBOTIS' own settings every Open pushed the closed jaws harder shut until the motor tripped its
+overload alarm (its LED blinks). `./lab.sh arm` therefore starts ROBOTIS' driver with the range measured on this arm
+(`ros_ws/src/arm_node/arm_node/gripper.py`), and the motor's current limit is set to 300 (about 0.8 A) in the motor
+itself, so a stall can't trip the alarm again. After the gripper has been taken apart or swapped: hold the arm, stop
+`./lab.sh arm`, run `./lab.sh gripper`, move the gripper by hand as it says, and put the two numbers it prints into
+`gripper.py`. Its open range also crosses the motor's turn boundary, which the motor only tracks while powered: hence
+*close the gripper before switching the arm on* (section 2).
+
 **The gripper: measure `GRIP_PIECE` once, before the first real Auto run (about a minute).**
 
 `GRIP_PIECE` is not the finger gap. It is the gripper *joint* position a pick closes to: −0.010 is fully closed,
@@ -352,6 +363,8 @@ The first one that is missing shows where the start broke:
 | The arm is jerky, or the controllers don't start | `cat /sys/bus/usb-serial/devices/ttyUSB0/latency_timer` must print `1`. If not: `./lab.sh usb` |
 | `ARM NOT READY: the controllers aren't active` or `the arm's driver (ros2_control_node) stopped` | Look above it for `Torque is enabled, cannot proceed` (a crashed or killed start leaves the torque on, and Ctrl-C can't release it then): hold the arm, `./lab.sh torque-off` (or switch its power off and on), start again. `Cannot connect` or no motor found: the arm's power and the cable from the USB adapter to the motors |
 | robot_app.py says `rosbridge localhost:9090: not connected` while `./lab.sh arm` runs | Look in the `./lab.sh arm` terminal for `rosbridge_websocket` and `process has died`. `No module named 'rclpy._rclpy_pybind11'`: ROS's nodes were run with our Python 3.13 instead of Humble's 3.10; `./lab.sh` prevents that since December 2026, so pull and start again. `Address already in use`: an old session still holds port 9090: `pgrep -af rosbridge`, kill it, start again |
+| The gripper motor's LED blinks, or Open does nothing / `the gripper didn't open` | Overload alarm: hold the arm, stop `./lab.sh arm`, switch the arm off and on, start again. If it comes back, run `./lab.sh gripper`: it shows the alarm, the current limit (should be 300) and measures the range again (*The lab gripper*, section 8) |
+| `the gripper reads … mm, outside its -10 to 19 mm` | The arm was switched on with the gripper open: hold the arm, stop `./lab.sh arm`, switch the arm off, close the gripper by hand, switch on, start again |
 | `the ROS side is already running` | Ctrl-C in the terminal that runs `./lab.sh arm` or `./lab.sh run`, wait a few seconds |
 | `the arm did not get there` | A motor gave up. If a motor LED blinks: overload, switch the arm's power off and on, then restart. Otherwise something blocks the arm |
 | `joints ... are outside their limits` | The arm lies past an end stop: `./lab.sh torque-off`, move it a little by hand, restart `./lab.sh arm` |

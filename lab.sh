@@ -8,6 +8,7 @@
 #   ./lab.sh torque-off        let the arm be moved by hand (afterwards restart ./lab.sh arm). Gentler, with the
 #                              ROS side running: robot_app.py's Rest & torque off lays it down at its saved rest
 #                              pose first (calib_data/rest_pose.json; Save as rest)
+#   ./lab.sh gripper           measure the gripper's open / closed motor positions by hand (ROS side stopped)
 #   ./lab.sh usb               install the arm's USB rule (setup does it; needs sudo)
 #   ./lab.sh python X.py ...   run one of our Python scripts
 set -euo pipefail
@@ -124,6 +125,7 @@ cmd_setup() {
     "$SELF" python auto_sort.py --self-test
     "$SELF" python speech.py --self-test
     "$SELF" python ros_ws/src/arm_node/arm_node/kinematics.py
+    "$SELF" python ros_ws/src/arm_node/arm_node/gripper.py
 
     echo "Setup finished."
 }
@@ -257,9 +259,7 @@ cmd_torque_off() {
     else
         # no driver (it refuses to start while a motor's torque is on, and a crashed one never turned it off):
         # tell the motors directly, on the port the driver would use
-        [ -x venv/bin/python ] || die "run ./lab.sh setup first"
-        env -u PYTHONPATH venv/bin/python -c 'import dynamixel_sdk' 2>/dev/null \
-            || env -u PYTHONPATH venv/bin/python -m pip install -q dynamixel-sdk==4.1.0
+        dxl_sdk
         env -u PYTHONPATH -u LD_LIBRARY_PATH venv/bin/python - "$PORT" <<'EOF' || die "torque is still on: switch the arm's power off (still holding it)"
 import sys
 from dynamixel_sdk import PacketHandler, PortHandler
@@ -283,6 +283,18 @@ EOF
     echo "(holds it where it lies, then rises to home), or restart ./lab.sh arm. Never turn torque back on directly."
 }
 
+dxl_sdk() {  # our venv's DYNAMIXEL SDK, for talking to the motors without the driver
+    [ -x venv/bin/python ] || die "run ./lab.sh setup first"
+    env -u PYTHONPATH venv/bin/python -c 'import dynamixel_sdk' 2>/dev/null \
+        || env -u PYTHONPATH venv/bin/python -m pip install -q dynamixel-sdk==4.1.0
+}
+
+cmd_gripper() {  # arm_node/gripper.py's numbers, measured again (after the gripper was taken apart, say)
+    ! pgrep -f ros2_control_node >/dev/null || die "stop ./lab.sh arm first (hold the arm): one program per port"
+    dxl_sdk
+    env -u PYTHONPATH -u LD_LIBRARY_PATH venv/bin/python ros_ws/src/arm_node/arm_node/gripper.py --measure
+}
+
 cmd_python() {
     [ -x venv/bin/python ] || die "run ./lab.sh setup first"
     # a terminal that sourced ROS carries Python 3.10 packages our Python must not import
@@ -297,7 +309,8 @@ case "$cmd" in
     arm) cmd_arm "$@" ;;
     cmd) cmd_cmd "$@" ;;
     torque-off) cmd_torque_off ;;
+    gripper) cmd_gripper ;;
     usb) cmd_usb ;;
     python) cmd_python "$@" ;;
-    *) sed -n '2,10p' "$SELF"; exit 2 ;;
+    *) sed -n '2,13p' "$SELF"; exit 2 ;;
 esac
