@@ -1,12 +1,4 @@
-"""Stereo-camera calibration backend for a two-camera over-the-table picking rig.
-
-Target: OpenCV checkerboard with PATTERN inner corners (10x7 squares). All
-real-world units are millimetres; OpenCV camera conventions throughout. A
-NiceGUI app drives this module's public API: find_corners / object_points /
-calibrate_camera / calibrate_stereo / board_pose / table_pose_from_pair /
-draw_axes plus the CameraCalib and StereoCalib dataclasses.
-"""
-
+# Checkerboard lens + stereo calibration and the table frame.
 import json
 from dataclasses import dataclass
 
@@ -25,7 +17,6 @@ def _to_gray(img: np.ndarray) -> np.ndarray:
 
 
 def find_corners(img: np.ndarray, pattern=PATTERN) -> np.ndarray | None:
-    """Locate checkerboard inner corners. Returns (N,2) float32 px, or None."""
     gray = _to_gray(img)
     use_small = gray.shape[1] > 1600
     scale = 1600.0 / gray.shape[1] if use_small else 1.0
@@ -58,7 +49,6 @@ def find_corners(img: np.ndarray, pattern=PATTERN) -> np.ndarray | None:
 
 
 def object_points(pattern=PATTERN, square_mm: float = 25.0) -> np.ndarray:
-    """(N,3) float32 board-frame corners: origin at first corner, x along rows, z=0."""
     n, m = pattern
     pts = np.zeros((n * m, 3), np.float32)
     pts[:, :2] = np.mgrid[0:n, 0:m].T.reshape(-1, 2) * square_mm
@@ -73,7 +63,6 @@ class CameraCalib:
     rms: float
 
     def undistort_points(self, pts: np.ndarray) -> np.ndarray:
-        """(N,2) pixels -> (N,2) normalized coords (no P)."""
         out = cv2.undistortPoints(pts.reshape(-1, 1, 2).astype(np.float64), self.K, self.dist)
         return out.reshape(-1, 2)
 
@@ -95,13 +84,11 @@ class StereoCalib:
         return float(np.linalg.norm(self.T))
 
     def projection_matrices(self) -> tuple[np.ndarray, np.ndarray]:
-        """P_l = [I|0], P_r = [R|T] in normalized coords (for undistorted points)."""
         pl = np.hstack([np.eye(3), np.zeros((3, 1))])
         pr = np.hstack([self.R, self.T.reshape(3, 1)])
         return pl, pr
 
     def triangulate(self, pts_left: np.ndarray, pts_right: np.ndarray) -> np.ndarray:
-        """Pixel (N,2) each -> (N,3) mm in left camera frame."""
         pl, pr = self.projection_matrices()
         u = self.left.undistort_points(pts_left)
         v = self.right.undistort_points(pts_right)
@@ -109,26 +96,13 @@ class StereoCalib:
         return (hom[:3] / hom[3]).T
 
     def to_table(self, pts_left_cam: np.ndarray) -> np.ndarray:
-        """(N,3) left-camera frame -> table frame."""
         if self.T_left_table is None:
-            raise ValueError("T_left_table is None: run table_pose_from_pair first")
+            raise ValueError("T_left_table is None: capture the table pose first")
         T_wl = np.linalg.inv(self.T_left_table)
         hom = np.c_[pts_left_cam, np.ones(len(pts_left_cam))] @ T_wl.T
         return hom[:, :3]
 
-    def rectify_maps(self, alpha: float = 0) -> tuple:
-        """(map_lx, map_ly, map_rx, map_ry, Q) via stereoRectify + initUndistortRectifyMap."""
-        w, h = self.left.image_size
-        T_comp = self.T.reshape(3, 1)
-        R1, R2, P1, P2, Q, _roi1, _roi2 = cv2.stereoRectify(
-            self.left.K, self.left.dist, self.right.K, self.right.dist,
-            (w, h), self.R, T_comp, flags=cv2.CALIB_ZERO_DISPARITY, alpha=alpha)
-        maps_l = cv2.initUndistortRectifyMap(self.left.K, self.left.dist, R1, P1, (w, h), cv2.CV_32FC1)
-        maps_r = cv2.initUndistortRectifyMap(self.right.K, self.right.dist, R2, P2, (w, h), cv2.CV_32FC1)
-        return maps_l[0], maps_l[1], maps_r[0], maps_r[1], Q
-
     def save(self, path) -> None:
-        """Write human-readable JSON (indent=2, arrays as nested lists)."""
         data = {
             "pattern": list(self.pattern),
             "square_mm": self.square_mm,
@@ -160,14 +134,12 @@ class StereoCalib:
 
 
 def _rms_px(points2d: np.ndarray, observed: np.ndarray) -> float:
-    """RMS reprojection error in px over a view: sqrt(mean(||p - x||^2))."""
     err = points2d.reshape(-1, 2) - observed.reshape(-1, 2)
     return float(np.sqrt(np.mean(np.sum(err * err, axis=1))))
 
 
 def calibrate_camera(corners: list[np.ndarray], image_size, pattern=PATTERN,
                      square_mm=25.0) -> tuple[CameraCalib, list[float]]:
-    """Intrinsics from >=3 views; second return = per-view RMS error in px."""
     if len(corners) < 3:
         raise ValueError(f"need at least 3 views of the board, got {len(corners)}")
     obj = object_points(pattern, square_mm)
@@ -180,7 +152,6 @@ def calibrate_camera(corners: list[np.ndarray], image_size, pattern=PATTERN,
 
 
 def _pose(corners: np.ndarray, cam: CameraCalib, pattern, square_mm: float) -> np.ndarray:
-    """Board->camera via IPPE, refined iteratively; returns 4x4."""
     obj = object_points(pattern, square_mm).reshape(-1, 1, 3)
     _, rvec, tvec = cv2.solvePnP(obj, corners.astype(np.float32).reshape(-1, 1, 2),
                                  cam.K, cam.dist, flags=cv2.SOLVEPNP_IPPE)
@@ -195,8 +166,6 @@ def _pose(corners: np.ndarray, cam: CameraCalib, pattern, square_mm: float) -> n
 def calibrate_stereo(corners_left: list[np.ndarray], corners_right: list[np.ndarray],
                      left: CameraCalib, right: CameraCalib, pattern=PATTERN,
                      square_mm=25.0) -> tuple[StereoCalib, list[float]]:
-    """Extrinsics from same-index synchronized pairs with fixed intrinsics.
-    Second return = per-pair RMS error in px."""
     if len(corners_left) != len(corners_right):
         raise ValueError(f"list lengths differ: {len(corners_left)} vs {len(corners_right)}")
     if len(corners_left) < 1:
@@ -226,36 +195,8 @@ def calibrate_stereo(corners_left: list[np.ndarray], corners_right: list[np.ndar
     return stereo, per_pair
 
 
-def board_pose(corners: np.ndarray, cam: CameraCalib, pattern=PATTERN,
-               square_mm=25.0) -> np.ndarray:
-    """4x4 board->camera pose via solvePnP."""
-    return _pose(corners, cam, pattern, square_mm)
-
-
-def table_pose_from_pair(corners_left, corners_right, stereo: StereoCalib,
-                         pattern=PATTERN, square_mm=25.0) -> tuple[np.ndarray, float]:
-    """Table frame from a flat board pair: origin = first inner corner, x along
-    rows, z up (towards the cameras). Returns (T_left_table 4x4, rms_px in the
-    RIGHT camera as a left/right consistency check)."""
-    T_cb = _pose(corners_left, stereo.left, pattern, square_mm)
-    if float(T_cb[:3, 2] @ (-T_cb[:3, 3])) < 0:  # board z axis points away from camera -> flip
-        R, t = T_cb[:3, :3], T_cb[:3, 3]
-        T_cb_flipped = np.eye(4)
-        T_cb_flipped[:3, :3] = R @ np.diag([1.0, -1.0, -1.0])
-        T_cb_flipped[:3, 3] = t
-    else:
-        T_cb_flipped = T_cb
-    # consistency check via the SOLUTION pose (unflipped = actual board pose)
-    X_left = (T_cb[:3, :3] @ object_points(pattern, square_mm).T).T + T_cb[:3, 3]
-    X_right = (stereo.R @ X_left.T).T + stereo.T
-    img_r = cv2.projectPoints(X_right.astype(np.float32).reshape(-1, 1, 3),
-                              np.zeros(3), np.zeros(3), stereo.right.K, stereo.right.dist)[0]
-    return T_cb_flipped, _rms_px(img_r, corners_right)
-
-
 def draw_axes(img: np.ndarray, T_cam_frame: np.ndarray, cam: CameraCalib,
               length_mm=100) -> np.ndarray:
-    """Copy of img with 3D axes (board/pose frame) drawn."""
     out = img.copy()
     cv2.drawFrameAxes(out, cam.K, cam.dist, cv2.Rodrigues(T_cam_frame[:3, :3])[0],
                       T_cam_frame[:3, 3], length_mm)
@@ -263,11 +204,6 @@ def draw_axes(img: np.ndarray, T_cam_frame: np.ndarray, cam: CameraCalib,
 
 
 def canonical_corners(img: np.ndarray, corners: np.ndarray, pattern=PATTERN) -> np.ndarray:
-    """The corners in a fixed order: the outer square diagonally out from the first corner is the dark one.
-
-    A detector may report a board in either of two orders (rotated 180 degrees), so two cameras, or two sessions,
-    could put the table origin at opposite corners. A board with cols + rows odd (9 x 6) has a dark square at one
-    end of that diagonal and a light one at the other, which settles it; other boards are returned as found."""
     cols, rows = pattern
     if (cols + rows) % 2 == 0:
         return corners
@@ -291,10 +227,6 @@ FULL_MODEL_VIEWS = 6     # views of a camera from which its lens distortion is f
 
 def calibrate_lens(corners: list[np.ndarray], image_size, pattern=PATTERN,
                    square_mm=25.0) -> tuple[CameraCalib, list[float], str]:
-    """Intrinsics from however many views there are (one is enough). Under FULL_MODEL_VIEWS only the focal length
-    is fitted (principal point at the image centre, square pixels, no distortion), which a single view of a board
-    seen at an angle pins down well; from FULL_MODEL_VIEWS on, the full model (calibrate_camera).
-    Returns (camera, per-view RMS px, "full" | "focal length only")."""
     if len(corners) >= FULL_MODEL_VIEWS:
         cam, errs = calibrate_camera(corners, image_size, pattern, square_mm)
         return cam, errs, "full"
@@ -314,19 +246,6 @@ def calibrate_lens(corners: list[np.ndarray], image_size, pattern=PATTERN,
 
 def stereo_from_table(corners_left, corners_right, left: CameraCalib, right: CameraCalib, pattern=PATTERN,
                       square_mm=25.0, same_camera=False, pairs=()) -> tuple[StereoCalib, dict]:
-    """The session calibration from a board lying flat on the table, seen by both cameras (corners in canonical
-    order, see canonical_corners), plus any other views of the board both cameras saw at the same time (`pairs`,
-    a list of (left corners, right corners)).
-
-    The table frame comes from the left camera's pose against the flat board. The stereo geometry (where the right
-    camera is from the left one) comes from all the views both cameras saw, the flat board included, fitted together
-    (calibrate_stereo, lenses fixed); without other views, from the two cameras' poses against the flat board alone,
-    which a lens error or a slightly bent board throws off.
-
-    Table frame as in table_pose_from_pair. Returns (StereoCalib, check): check has each camera's reprojection
-    error on the flat board (px; the right one through the stereo geometry, so it shows how well the two agree), how
-    far the board's corners triangulate from where they are (mm, mean and max), and with `pairs` the stereo
-    error of each view (pair_px: the flat board first, then `pairs` in order) and how many views that was."""
     flip = np.diag([1.0, -1.0, -1.0, 1.0])
     T_l = _pose(corners_left, left, pattern, square_mm)
     flipped = float(T_l[:3, 2] @ (-T_l[:3, 3])) < 0     # board z must point towards the camera: z up
@@ -338,7 +257,7 @@ def stereo_from_table(corners_left, corners_right, left: CameraCalib, right: Cam
         return (T @ flip if flipped else T), _rms_px(px, corners)
     T_l, err_l = pose(corners_left, left)
     check = {"left_px": err_l, "right_px": None, "mean_mm": None, "max_mm": None, "pair_px": None, "stereo_views": 1}
-    if same_camera:      # one camera for both views: no disparity; 1 mm stands in so rectification doesn't divide by 0
+    if same_camera:
         R, t, err_r = np.eye(3), np.array([-1.0, 0.0, 0.0]), err_l
     elif pairs:
         st, per_pair = calibrate_stereo([corners_left] + [p[0] for p in pairs], [corners_right] + [p[1] for p in pairs],

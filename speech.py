@@ -1,30 +1,4 @@
-"""Speech-to-text for participant answers: Silero VAD + NVIDIA Canary-1B-v2 (GGUF), English or Hungarian.
-
-The robot asks "Is this <colour>?" and the participant answers out loud ("yes"/"no", then a colour if the
-robot was wrong). Listener opens the mic (16 kHz mono float32) and a worker thread runs Silero VAD on the
-blocks; complete speech segments are transcribed with Canary and handed over via on_utterance(). match()
-maps a transcript to the awaited answers; an ambiguous transcript returns None and the operator decides.
-mute()/unmute() bracket the robot's voice: while muted the VAD keeps being fed (its state stays
-continuous) but every event is dropped, and speech running across the unmute point gets that point as
-its onset and is flagged Utterance.clipped.
-
-Times: Utterance.t_onset / t_end are time.monotonic() from PortAudio's paired capture clock (its ADC-time
-pairing applies when the block was sampled, inside the callback), so reaction times measured from the
-robot's question are not skewed by buffering or by ASR itself. A block whose clock pair is unusable
-continues linearly from the previous one and is flagged Utterance.clock="callback". t_onset is a VAD-frame
-(32 ms) estimate: the saved audio plus Utterance.t_audio (time of audio[0], the start of the pre-roll)
-let the true onset be refined offline. A processing error resets the pipeline on the same sample clock
-and is reported via on_error — the bookkeeping never desyncs. The first ever Canary run compiles Vulkan
-pipelines (~15 s once, cached on disk afterwards; per language and unseen input width), so start() pads
-and transcribes silence once at every bucket length in every of LANGUAGES before it reports ready; later
-utterances transcribe in ~50 ms.
-
-Usage (from the repo root):
-    venv/bin/python speech.py --list-devices
-    venv/bin/python speech.py --test [--lang hu] [--device N]    # live mic: level + utterances
-    venv/bin/python speech.py --file x.wav [--lang en]           # offline, the same VAD+ASR path
-    venv/bin/python speech.py --self-test                        # match() + segmenter, no models needed
-"""
+# Spoken answers: microphone -> VAD -> speech recognition.  speech.py --test | --self-test
 import argparse
 import bisect
 import math
@@ -65,8 +39,7 @@ NEG_SCOPE = 4               # a hit stops counting when one of these sits NEG_SC
 LANGUAGES = ("en", "hu")    # both warm up; the language is switched any time
 COLORS = ("red", "blue", "green")
 
-WORDS = {   # answers -> words / phrases per language; multi-word = consecutive whole words. Only unambiguous
-            # ones here: "right"/"ja"/"aha" and the like answer themselves ("Right, it's blue").
+WORDS = {
     "en": {"yes": ["yes", "yeah", "yep", "yup", "correct", "sure", "true", "of course",
                    "that is right", "that s right"],
            "no": ["no", "nope", "nah", "wrong", "incorrect", "false", "is not",
@@ -83,24 +56,18 @@ UNCERTAIN = ("don t know", "do not know", "not sure", "no idea", "maybe", "perha
 
 
 class SpeechUnavailable(Exception):
-    """Cannot listen at this time: models, packages or the mic. The message says what to do."""
+    pass
 
 
 def _words(text):
-    """One lowercase clause string -> tokens: 'it s blue' -> [it, s, blue]."""
     return "".join(c if unicodedata.category(c)[0] == "L" else " " for c in text).split()
 
 
-# Hungarian "nem" is both the answer "no" and the ordinary negator: it only answers on its own or right
-# before one of these ("nem az", "nem igaz", "nem piros"); anywhere else ("nem emlékszem") it is grammar
 HU_NEM_NEXT = frozenset(("az",)) | frozenset(
     t for k in ("yes",) + COLORS for w in WORDS["hu"][k] for t in _words(w))
 
 
 def _clauses(text):
-    """Token lists per clause: punctuation splits before tokenizing (Canary punctuates, and a negation
-    must not scope across a comma) with contractions expanded first: "No, it's blue" -> [[no],
-    [it, s, blue]], "isn't" -> [is, not] (the typographic apostrophe too)."""
     text = unicodedata.normalize("NFKC", text).lower()
     text = re.sub(r"n['’]t\b", " not", text)                    # isn't -> is not
     return [w for c in re.split(r"[,.;!?…–—-]+", text)          # it's -> it s
@@ -108,8 +75,6 @@ def _clauses(text):
 
 
 def _scan(clauses, tokens):
-    """Do the phrase tokens occur consecutively in one clause? -> (left standing, negated): a hit is
-    negated when a negator sits within the NEG_SCOPE tokens before it in that clause."""
     plain = negated = False
     for w in clauses:
         for i in range(len(w) - len(tokens) + 1):
@@ -122,20 +87,11 @@ def _scan(clauses, tokens):
 
 
 def _nem_answers(clauses):
-    """A clausal Hungarian "nem" is the answer "no" when it stands alone ("Nem.") or is immediately
-    followed by az / a colour / a yes-word; before anything else it is the ordinary negator
-    ("nem emlékszem", "nem látom") and answers nothing — the operator decides."""
     return any(w == ["nem"] or any(w[i + 1] in HU_NEM_NEXT for i, t in enumerate(w[:-1]) if t == "nem")
                for w in clauses)
 
 
 def match(text: str, options: Sequence[str], language: str, asked=None) -> str | None:
-    """The one awaited answer the transcript points to, else None (the operator decides).
-
-    A negated yes-word counts as "no" ('not right', 'nem igaz'); words of doubt mean no answer at all;
-    with `asked` given (yes/no question), a plain yes beside the asked colour negated ("Yes, not red")
-    or a different un-negated colour contradicts -> None, while a no beside any colour stays "no".
-    """
     clauses = _clauses(text)
     if any(_scan(clauses, _words(u))[0] for u in UNCERTAIN):
         return None
@@ -157,8 +113,6 @@ def match(text: str, options: Sequence[str], language: str, asked=None) -> str |
 
 
 class _Timeline:
-    """Stream sample index -> time.monotonic(): (first sample, t) per captured block, linear in between."""
-
     SPAN = 30 * SR          # kept sample span: far more than a slice can ever reach back (preroll + 8 s)
 
     def __init__(self):
@@ -170,7 +124,6 @@ class _Timeline:
             del self.blocks[0]
 
     def at(self, sample):
-        """Time of one sample; the file path adds (i, i/SR) blocks, so this just yields i/SR there."""
         k = bisect.bisect_right([f for f, _ in self.blocks], sample) - 1
         first, t = self.blocks[max(k, 0)]
         return t + (sample - first) / SR
@@ -191,17 +144,6 @@ class Segment:
 
 
 class Segmenter:
-    """VAD frame probabilities -> Onset / Segment events on the stream-sample clock, no audio I/O of its
-    own. The vad callable is fed a block and returns the probabilities of the VAD frames the block
-    completes, in order (frame k covers samples base+k*FRAME..+FRAME-1; a too-short tail stays buffered
-    inside the callable). Parameters are the module constants START_THR / END_THR / MIN_SPEECH_S / ...
-
-    mute()/unmute(at) bracket the robot's voice: events are dropped in between, but the VAD keeps being
-    fed so its state stays continuous. The onset walks back over contiguous frames at or above
-    ONSET_BACK_THR (a 32 ms VAD-frame estimate either way) and never before the unmute point; speech
-    running across `at` gets `at` as its onset and is flagged clipped.
-    """
-
     def __init__(self, vad=None, base=0, floor=None):
         self.vad = vad
         self.base = base        # stream sample of the first frame (a reset stream continues, not restarts)
@@ -235,7 +177,6 @@ class Segmenter:
         return [] if self._muted else events
 
     def _first(self, a):
-        """Onset to declare for the frame that just crossed START_THR (start sample a)."""
         back = 0
         for p in reversed(self._hist[:-1]):
             if p < ONSET_BACK_THR:
@@ -247,7 +188,6 @@ class Segmenter:
         return onset
 
     def _close(self, cut):
-        """Close the segment at `cut`; a too-short blip is dropped (its Onset already went out; that's ok)."""
         onset, self._onset, clip, self._clip = self._onset, None, self._clip, False
         if cut - onset < int(MIN_SPEECH_S * SR):
             return None
@@ -255,14 +195,9 @@ class Segmenter:
                        cut + int(POST_ROLL_S * SR), clip)
 
     def mute(self):
-        """The robot speaks: an open segment is dropped silently and events are suppressed until
-        unmute(); feeding continues so the VAD state stays continuous."""
         self._onset, self._clip, self._muted = None, False, True
 
     def unmute(self, at):
-        """Listening is back on from stream sample `at` on: onsets never go before it. Speech running
-        across `at` gets `at` as its onset and is flagged clipped. Returns the Onset event for it (the
-        one whose real onset was lost to the robot's voice) or None."""
         self._muted, self._floor = False, at
         onset = self._onset
         if onset is not None:                   # speech runs across the unmute: its onset isn't real
@@ -295,10 +230,6 @@ def _check_model(path, what):
 
 
 class _Engine:
-    """Both models loaded once. run()/vad() come from one thread only (one compute call at a time per
-    Model) — which both the Listener worker and the --file path hold to: they never overlap.
-    """
-
     def __init__(self, model=MODEL, vad_model=VAD_MODEL):
         _check_model(model, "Canary-1B-v2")
         _check_model(vad_model, "Silero VAD")
@@ -317,8 +248,6 @@ class _Engine:
         self.vads.stream_reset()
 
     def run(self, pcm, language):
-        """(text, error): silence can decode into a token loop (not a failure); a real failure returns
-        the error string and an unusable text."""
         try:
             with self.asr.session() as s:   # Canary requires the language; VAD said when, ASR says what
                 return s.run(pcm, language=language, pnc="off").text.strip(), None
@@ -328,8 +257,6 @@ class _Engine:
             return "", f"{type(e).__name__}: {e}"
 
     def warmup(self):
-        """Transcribe silence once at every bucket length in every language (LANGUAGES): exactly what
-        keeps real utterances ~50 ms however the language is switched meanwhile."""
         for s in BUCKETS:
             for lang in LANGUAGES:
                 self.run(np.zeros(int(s * SR), np.float32), lang)
@@ -340,11 +267,6 @@ class _Engine:
 
 
 class _Ear:
-    """The pipeline the Listener and the --file path share: block -> segmenter (real or injected VAD) ->
-    padded bucket -> transcription -> utterance events. Language is read at transcription time, so it can
-    change until the moment an utterance is transcribed. Callbacks run on the caller's thread.
-    """
-
     def __init__(self, engine, language="en", on_utterance=None, on_speech_start=None):
         self.engine = engine
         self.language = language if callable(language) else (lambda: language)
@@ -358,9 +280,6 @@ class _Ear:
         self._unmute_at = None      # last unmute point, kept for a reset
 
     def push(self, block, first, t, clk="adc"):
-        """A 16 kHz float32 block; first = the block's first stream sample, t = monotonic time of it, clk
-        = that block's clock kind. A processing error resets the pipeline and re-raises (the sample
-        bookkeeping survives: the next block continues at first + len(block))."""
         try:
             self.timeline.add(first, t)
             self.blocks.append((first, block, clk))
@@ -378,20 +297,16 @@ class _Ear:
             del self.blocks[0]
 
     def reset(self, base):
-        """After an error: fresh VAD stream and segmenter; the stream-sample clock continues at `base`
-        (the next block's first sample), it does not restart at 0."""
         self.engine.vad_reset()
         self.seg = Segmenter(self.engine.vad, base=base, floor=self._unmute_at)
         if self._muted:
             self.seg.mute()
 
     def mute(self):
-        """The robot starts speaking: events are dropped until unmute() (the VAD keeps being fed)."""
         self._muted = True
         self.seg.mute()
 
     def unmute(self):
-        """The robot's line ended: speech already running is clipped at the unmute point."""
         at, self._muted, self._unmute_at = self.n, False, self.n
         ev = self.seg.unmute(at)
         if ev and self.on_speech_start:
@@ -409,8 +324,6 @@ class _Ear:
                                         clipped=seg.clipped, clock=clk, error=error))
 
     def transcribe(self, pcm):
-        """Pad with trailing silence up to the next bucket length (see module docstring), then ASR:
-        (text, wall time, language used, error)."""
         target = int(max(BUCKET_MIN_S, math.ceil(len(pcm) / SR / BUCKET_STEP_S) * BUCKET_STEP_S) * SR)
         if len(pcm) < target:   # never longer than BUCKET_MAX_S: force-cut speech + rolls
             pcm = np.concatenate([pcm, np.zeros(target - len(pcm), np.float32)])
@@ -420,17 +333,6 @@ class _Ear:
 
 
 class Listener:
-    """Live mic listener. start() is blocking (model load + warm-up, then the mic opens) and raises
-    SpeechUnavailable with an actionable message; call it once, stop() is idempotent.
-
-    Callbacks run on the worker thread: on_speech_start(t_onset) as soon as the VAD declares speech —
-    a below-150 ms blip may never return as an utterance — and on_utterance(u) after ASR, ~50 ms after
-    t_end; on_error(msg) for a runtime processing error (the pipeline reset itself and keeps running).
-    language ("en"/"hu") can be changed any time and is used for the next utterance; level_db is the
-    metered mic RMS in dBFS; ready is True once utterances can arrive. mute()/unmute() bracket the
-    robot's voice: while muted, onsets and utterances are all dropped (see Segmenter).
-    """
-
     def __init__(self, language="en", model=MODEL, vad_model=VAD_MODEL, device=None,
                  on_utterance=None, on_speech_start=None, on_error=None):
         self.language = language
@@ -492,7 +394,7 @@ class Listener:
                                           callback=self._callback)
             self.rate = SR
         except Exception as e:
-            try:    # a device that won't take 16 kHz: open at its own rate, resample in the callback
+            try:
                 self.rate = int(info["default_samplerate"])
                 self._stream = sd.InputStream(samplerate=self.rate, channels=1, dtype="float32", device=dev,
                                               callback=self._callback)
@@ -504,9 +406,6 @@ class Listener:
             pass    # Pa refused: the estimate stays
 
     def _callback(self, data, frames, tinfo, status):
-        """Light: copy + timing + hand over to the worker. Capture time from PortAudio's paired clock:
-        its ADC time says when the block's first sample was sampled, measured in PortAudio's own clock.
-        An unusable pair continues from the previous block, or falls back to the stream input latency."""
         x = np.array(data[:, 0], dtype=np.float32)
         if self.rate != SR:                             # linear interpolation, no resampler dependency
             n = max(1, int(round(frames * SR / self.rate)))
@@ -527,7 +426,6 @@ class Listener:
 
     @property
     def age_s(self):
-        """Seconds since the mic last captured a block (None: none captured yet)."""
         if self.last_t is None:
             return None
         return time.monotonic() - (self.last_t + self.last_n / SR)
@@ -550,18 +448,14 @@ class Listener:
                     print(f"speech: {msg}", file=sys.stderr)
 
     def mute(self):
-        """The robot starts speaking: everything until unmute() is discarded (the VAD stays warm)."""
         if self._ear:
             self._ear.mute()
 
     def unmute(self):
-        """The robot's line ended: speech running across the unmute point comes out clipped."""
         if self._ear:
             self._ear.unmute()
 
     def stop(self):
-        """Idempotent: closes the mic stream (no new blocks arrive), joins the worker so its in-flight
-        call finishes, frees the models (start() reloads)."""
         self._stop = True
         if self._stream:
             self._stream.stop()
@@ -578,8 +472,6 @@ class Listener:
 
 
 def _child(language, device, events, control):
-    """ListenerProcess's child: a Listener whose events go back over a queue; exits when its parent is
-    gone (nobody is left to read us)."""
     lst = Listener(language, device=device,
                    on_utterance=lambda u: events.put(("utterance", u)),
                    on_speech_start=lambda t: events.put(("onset", t)),
@@ -613,16 +505,6 @@ def _child(language, device, events, control):
 
 
 class ListenerProcess:
-    """A Listener in a child process, so a native crash in the speech engine can't take the experiment session
-    down with it. Same callbacks, delivered on a reader thread here: on_utterance(u), on_speech_start(t),
-    on_error(msg) for runtime processing errors plus on_state(state, detail) with state "loading" | "ready" |
-    "error" | "crashed" | "stopped". mute()/unmute() forward over the control queue. warning says what
-    listening can't currently do (None when all is well): "no audio from the microphone for N s" (the age of
-    the last captured block, from the child's heartbeat), "speech process not responding" (a live child
-    without an event for 3 s). time.monotonic() is system-wide on Linux and macOS, so the child's onset
-    times compare directly with this process's clock. start() returns at once.
-    """
-
     def __init__(self, language="en", device=None, on_utterance=None, on_speech_start=None, on_state=None,
                  on_error=None):
         self._language, self.device = language, device
@@ -661,18 +543,14 @@ class ListenerProcess:
             self.on_state(state, detail)
 
     def mute(self):
-        """The robot starts speaking: discard everything until unmute()."""
         if self._proc:
             self._control.put(("mute",))
 
     def unmute(self):
-        """The robot's line ended."""
         if self._proc:
             self._control.put(("unmute",))
 
     def _warn(self):
-        """warning is re-evaluated on every reader wake; state "ready" only, so it never talks over
-        loading/crash states."""
         self.warning = None
         if self.state != "ready":
             return
@@ -738,7 +616,6 @@ def _devices():
 
 
 def _file(path, language):
-    """Offline: the file flows through the same segmenter + VAD + ASR path as the live listener."""
     with wave.open(str(path)) as w:
         if (w.getnchannels(), w.getsampwidth(), w.getframerate()) != (1, 2, SR):
             sys.exit(f"{path}: needs a 16 kHz mono 16-bit WAV, got {w.getframerate()} Hz, {w.getnchannels()}"
@@ -758,7 +635,6 @@ def _file(path, language):
 
 
 def _test(args):
-    """Live mic: level line every ~2 s, each utterance with its match and timings."""
     listener = Listener(args.lang, device=args.device)
     listener.on_utterance = lambda u: print(  # noqa: E731  (used once)
         f'"{u.text}"  yes/no={match(u.text, ("yes", "no"), listener.language) or "-"}'
@@ -799,8 +675,7 @@ def self_test():
     assert m("No, not red, it's blue", colours, "en") == "blue"
     assert m("nem piros, kék", colours, "hu") == "blue" and m("nem is piros", colours, "hu") is None
     assert m("Nem igaz", y_n, "hu") == "no" and m("it isn't", y_n, "en") == "no"
-    assert m("Ask not!", y_n, "en") is None                  # neither word is an answer
-    # uncertainty means no answer at all
+    assert m("Ask not!", y_n, "en") is None
     assert m("Nem tudom.", y_n, "hu") is None and m("Nem vagyok biztos.", y_n, "hu") is None
     assert m("not sure", y_n, "en") is None and m("I have no idea", y_n, "en") is None
     assert m("maybe blue", colours, "en") is None and m("talán piros", colours, "hu") is None
@@ -817,8 +692,6 @@ def self_test():
     assert m("Igen.", y_n, "hu") == "yes" and m("Nem.", y_n, "hu") == "no" and m("Persze", y_n, "hu") == "yes"
     assert m("így van", y_n, "hu") == "yes" and m("igy van", y_n, "hu") == "yes"
     assert m("Rossz!", y_n, "hu") == "no" and m("Nem az", y_n, "hu") == "no"
-    # Hungarian "nem" answers only alone or before az / a colour / a yes-word; elsewhere (with a verb
-    # after it) it is the ordinary negator and matches nothing, so the operator decides
     assert m("igen", y_n, "hu") == "yes" and m("Nem, kék.", y_n, "hu") == "no"
     assert m("nem igaz", y_n, "hu") == "no" and m("nem az", y_n, "hu") == "no"
     assert m("nem emlékszem", y_n, "hu") is None and m("nem látom", y_n, "hu") is None
@@ -912,7 +785,7 @@ def self_test():
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description='Spoken answers: microphone -> VAD -> speech recognition.')
     ap.add_argument("--list-devices", action="store_true")
     ap.add_argument("--test", action="store_true", help="live mic: ready line, level, utterances")
     ap.add_argument("--file", help="offline: a 16 kHz mono 16-bit WAV through the same pipeline")

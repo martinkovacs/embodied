@@ -1,19 +1,4 @@
-"""Render synthetic stereo-vision test data with two cameras.
-
-Usage:
-    blender -b -P render_stereo.py -- [--out synthetic] [--n-calib 25] [--square-mm 25]
-
-Outputs (in --out):
-    calib/left_XX.png, calib/right_XX.png   checkerboard at random poses
-    table_left.png / table_right.png        board lying flat on the table
-    scene_left.png / scene_right.png        cylinders on the table
-    ground_truth.json                       K, stereo R/T, board poses, cylinders
-
-All internal units are metres; JSON distances/matrices are in millimetres.
-Camera/geometry conventions: Blender camera looks down -Z with +Y up;
-OpenCV camera looks down +Z with +Y down, so
-    world->cv_cam rotation = diag(1, -1, -1) @ (blender world->cam rotation).
-"""
+# Blender script that renders synthetic/ (stereo calibration + scene).  blender -b -P render_stereo.py
 import argparse
 import math
 import os
@@ -63,12 +48,6 @@ def material(name, rgba, roughness):
 
 
 class Board:
-    """Checkerboard: thin white base plane + 35 black square quads (real geometry).
-
-    Local frame: origin at board centre, x across the 10-square direction,
-    y across the 7-square direction, z up out of the board.
-    """
-
     def __init__(self, parent_collection):
         white = material("board_white", (0.90, 0.90, 0.90, 1), 0.5)
         black = material("board_black", (0.02, 0.02, 0.02, 1), 0.5)
@@ -113,11 +92,9 @@ class Board:
         self.set(Matrix.Identity(4), (0, 0, 0))
 
     def set(self, rot, loc):
-        """rot: 3x3 board->world rotation (identity = flat, z up); loc: centre in world."""
         self.root.matrix_world = Matrix.Translation(Vector(loc)) @ rot.to_4x4()
 
     def corners_world(self):
-        """4 outer corners of the full board (base plane) in world coords."""
         out = []
         for sx in (-1, 1):
             for sy in (-1, 1):
@@ -126,7 +103,6 @@ class Board:
 
 
 def world_to_cv(cam):
-    """4x4 world -> OpenCV camera frame (metres): Blender camera frame with y and z flipped."""
     return Matrix.Diagonal((1, -1, -1, 1)) @ cam.matrix_world.inverted()
 
 
@@ -172,8 +148,6 @@ def build_scene():
     fill.data.energy = 2
     fill.data.size = 1.0
 
-    # Stereo rig: fixed, no randomness. Both cameras identical, 150 mm baseline
-    # along x, looking down (~25 deg off vertical) and slightly forward at origin.
     cams = []
     for name, side in (("left", -1), ("right", 1)):
         loc = Vector((side * BASELINE / 2, CAM_Y, CAM_H))
@@ -238,7 +212,6 @@ def visible_in_both(corners, scene, cams, lo=0.03, hi=0.97):
 
 
 def rand_board_pose(rng):
-    """Random board pose over the workspace, height 0-250 mm, tilt <= 35 deg, any yaw."""
     yaw = rng.uniform(0, 2 * math.pi)
     tilt_axis_ang = rng.uniform(0, 2 * math.pi)
     tilt = math.radians(rng.uniform(5, 35))  # small tilt avoids grazing-light glare

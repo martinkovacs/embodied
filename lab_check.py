@@ -1,14 +1,4 @@
-"""Is the lab PC ready? Each check prints OK, WARN or FAIL with what to do. Moves nothing.
-
---hover then tests the whole chain from camera to arm: the arm goes home, the cameras find the pieces, and the
-fingertips stop above each one (approach height, slowly). Only your eyes can tell if that's the right place. It's
-the one check that catches a table origin on the wrong end of the board, because such a fit is self-consistent.
-
-Usage (from the repo root):
-    ./lab.sh python lab_check.py [--fake]     # --fake: no USB adapter expected (./lab.sh arm --fake)
-    ./lab.sh python lab_check.py --sound      # also plays one of the robot's lines
-    ./lab.sh python lab_check.py --hover
-"""
+# Lab readiness check.  ./lab.sh python lab_check.py [--hover]
 import argparse
 import asyncio
 import csv
@@ -41,7 +31,6 @@ class Warn(Exception):
 
 
 def step(name, results, fn):
-    """Run one check: fn returns the OK detail, or raises Fail / Warn with what's wrong and what to do."""
     try:
         results.append(("OK", name, fn() or ""))
     except Warn as e:
@@ -80,7 +69,6 @@ def check_controllers(arm):
 
 
 def read_joints(arm):
-    """The arm's four joints from one fresh /joint_states."""
     import roslibpy
     got = {}
     topic = roslibpy.Topic(arm.ros, "/joint_states", "sensor_msgs/JointState")
@@ -105,7 +93,6 @@ def check_pose(arm):
 
 
 def check_node(arm):
-    """A stop with nothing running moves nothing and proves commands get to arm_node and answers come back."""
     async def ask():
         for _ in range(2):      # the very first message on a new topic can go missing
             try:
@@ -119,16 +106,16 @@ def check_node(arm):
 
 def check_calibration():
     if not cameras.CALIB_PATH.exists():
-        raise Fail("no real calibration yet: do the calib_gui.py step")
+        raise Fail("no real calibration yet: do the calib_app.py step")
     c = StereoCalib.load(cameras.CALIB_PATH)
     if c.T_left_table is None:
-        raise Fail("no table pose: capture it in calib_gui.py")
+        raise Fail("no table pose: capture it in calib_app.py")
     flat = [side for side in ("left", "right") if not any(getattr(c, side).dist)]
     if flat:
         raise Fail(f"{' and '.join(flat)} lens without distortion: capture 6+ lens views per camera in calib_app.py "
                    "(Capture view), then Capture table")
     if c.rms >= 1.0:
-        raise Fail(f"RMS {c.rms:.2f} px is too high: delete the worst pairs in calib_gui.py and recalibrate")
+        raise Fail(f"RMS {c.rms:.2f} px is too high: delete the worst pairs in calib_app.py and recalibrate")
     if c.rms >= 0.5:
         raise Warn(f"RMS {c.rms:.2f} px, aim for under 0.5")
     return f"RMS {c.rms:.2f} px"
@@ -136,25 +123,21 @@ def check_calibration():
 
 def check_cameras():
     st = cameras.load_settings()
-    if st["test_mode"]:
-        raise Fail("calib_gui.py is in test mode: switch it off in Setup and press Connect")
-    if st["one_camera"]:
-        raise Fail("calib_gui.py is in one-camera mode: switch it off in Setup and press Connect")
     have = cameras.list_cameras()
     for side in ("left", "right"):
         if st[side] not in [spec for spec, _ in have]:
-            raise Fail(f"{side} camera is {st[side]}, but the cameras found are {have or 'none'}: in calib_gui.py Setup "
+            raise Fail(f"{side} camera is {st[side]}, but the cameras found are {have or 'none'}: in calib_app.py Setup "
                        "press Use the Basler cameras. None found: see LAB_GUIDE.md")
     if st["left"] == st["right"]:
-        raise Fail("left and right are the same camera: fix it in calib_gui.py Setup")
+        raise Fail("left and right are the same camera: fix it in calib_app.py Setup")
     try:
         vision = runner.Vision()
     except RuntimeError as e:
-        raise Fail(f"{e} (close calib_gui.py: only one program can use a camera)") from None
+        raise Fail(f"{e} (close calib_app.py: only one program can use a camera)") from None
     try:
         left, right = cameras.fresh_pair(*vision.sources)
         if left is None or right is None:
-            raise Fail("a camera gives no image: both on the same USB port or hub? Move one, or close calib_gui.py")
+            raise Fail("a camera gives no image: both on the same USB port or hub? Move one, or close calib_app.py")
         for side, img in (("left", left), ("right", right)):
             if img.mean() < 8:
                 raise Fail(f"the {side} image is black: lens cap, or no light?")
@@ -252,13 +235,13 @@ async def hover(host):
     print(f"\n{right} right, {wrong} wrong.")
     if wrong:
         print("Far off (the arm goes somewhere else entirely): the table origin was typed at the wrong end of the board.\n"
-              "Redo robot_frame.py with x and y measured from the corner the axes in calib_gui.py mark.\n"
+              "Redo robot_frame.py with x and y measured from the corner the axes in calib_app.py mark.\n"
               "A few mm off, the same way everywhere: redo robot_frame.py with more care, then --check.")
     return 1 if wrong else 0
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description='Lab readiness check.')
     ap.add_argument("--host", default="localhost", help="rosbridge host (port 9090)")
     ap.add_argument("--fake", action="store_true", help="no USB adapter expected (./lab.sh arm --fake)")
     ap.add_argument("--sound", action="store_true", help="play one of the robot's lines")

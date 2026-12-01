@@ -1,20 +1,4 @@
-"""Writes layouts/lab.yaml: where the pieces start and where they go, on the real table, and shows it on the cameras.
-
-Run it after calib_gui.py and robot_frame.py. Every position is one the arm reaches, at least 40 mm from the others
-and seen by both cameras. The program picks the places itself: the pieces' slots in the middle of the arm's sweep,
-red and green on one side, blue on the other, with an empty strip between the groups so each one reads as a
-group of its own. The result goes through the same check as a session start (runner.check_scenario), for every scenario asked for.
-
---view shows both cameras with the layout drawn on them: put each piece on its circle. A circle turns thick once
-the cameras see the right colour there. Press q to quit.
-
-Usage (from the repo root):
-    ./lab.sh python lab_layout.py                       # room for every scenario
-    ./lab.sh python lab_layout.py --conditions smoke correct     # less room needed
-    ./lab.sh python lab_layout.py --bounds -50 400 -200 300      # keep inside these table x and y, mm
-    ./lab.sh python lab_layout.py --view [--condition smoke]     # only the slots this scenario uses
-    ./lab.sh python lab_layout.py --self-test
-"""
+# Writes layouts/lab.yaml for runner.py.  ./lab.sh python lab_layout.py [--view | --self-test]
 import argparse
 import sys
 import tempfile
@@ -29,14 +13,14 @@ import cameras
 import pieces
 import robot_frame
 import runner
-from arm_node.kinematics import J1_X, R_MIN, ik  # noqa: E402  via robot_frame
+from arm_node.kinematics import GRASP_Z, J1_X, LIFT, R_MIN, vertical  # noqa: E402  via robot_frame
 from stereo_calib import StereoCalib
 
 GRID_MM = 42.0                  # the check wants 40: a little over, so a rounded position still passes
 R_RANGE = (max(R_MIN, 100.0), 205.0)    # from the arm's axis; the range kinematics.py's self-test proves works
 IMAGE_MARGIN_PX = 30            # a piece this close to the image edge is easily cut off
 PIECE_R_MM = pieces.PIECE_D_MM / 2
-GROUP_GAP_MM = 60.0             # between two groups: over one grid step, so a row of positions stays empty between them
+GROUP_GAP_MM = 60.0
 SHIFTS = 6                      # grid offsets tried along each axis: the best fills the ring
 PREFIX = {"r": "red", "g": "green", "b": "blue"}
 BGR = {"red": (60, 60, 230), "blue": (230, 120, 40), "green": (80, 200, 80)}
@@ -49,7 +33,6 @@ def scenario(condition):
 
 
 def demand(conditions):
-    """(slot ids, first seen first; colour -> spots needed in the worst case of any of the conditions)."""
     slots, need = [], dict.fromkeys(runner.COLORS, 0)
     for name in conditions:
         sc = scenario(name)
@@ -61,7 +44,6 @@ def demand(conditions):
 
 
 def visible(calib, x, y):
-    """Is a piece at table (x, y), base to top face, inside both camera images?"""
     rim = [(x + PIECE_R_MM * cos(a), y + PIECE_R_MM * sin(a), z)
            for a in np.linspace(0, 2 * pi, 8, endpoint=False) for z in (0.0, pieces.PIECE_H_MM)]
     for side in ("left", "right"):
@@ -77,7 +59,6 @@ def visible(calib, x, y):
 
 
 def project(calib, side, points):
-    """Table points (N, 3) mm -> image pixels (N, 2)."""
     cam, T = pieces.camera_table_pose(calib, side)
     rvec, _ = cv2.Rodrigues(T[:3, :3])
     return cv2.projectPoints(np.array(points, float), rvec, T[:3, 3], cam.K, cam.dist)[0].reshape(-1, 2)
@@ -88,15 +69,13 @@ def reachable(T, x, y):
     if not R_RANGE[0] <= hypot(rx - J1_X, ry) <= R_RANGE[1]:
         return False
     try:
-        for z in runner.REACH_Z:
-            ik(rx, ry, rz + z)
+        vertical(rx, ry, rz + GRASP_Z + LIFT, rz + GRASP_Z)
     except ValueError:
         return False
     return True
 
 
 def candidates(calib, T, bounds):
-    """The fullest hex grid of table (x, y) the arm reaches and both cameras see."""
     Tinv = np.linalg.inv(T)
     bx, by = (Tinv[:3, :3] @ np.array([J1_X, 0.0, 0.0]) + Tinv[:3, 3])[:2]
     row, span = GRID_MM * 3 ** 0.5 / 2, int(R_RANGE[1] / GRID_MM) + 3
@@ -114,7 +93,6 @@ def candidates(calib, T, bounds):
 
 
 def build(calib, T, conditions, frame_name, bounds=None):
-    """The layout dict for the conditions, or SystemExit saying how far off it is."""
     slot_ids, need = demand(conditions)
     total = len(slot_ids) + sum(need.values())
     cands, (bx, by) = candidates(calib, T, bounds)
@@ -129,8 +107,6 @@ def build(calib, T, conditions, frame_name, bounds=None):
     sizes = [need["red"], need["green"], len(slot_ids), need["blue"]]    # the groups, in their order along the sweep
 
     def groups(start):
-        """The groups taken one after the other from by_angle[start:], each followed by an empty strip; None if
-        they don't fit."""
         out, left = [], by_angle[start:]
         for n in sizes:
             if len(left) < n:
@@ -167,7 +143,6 @@ def write(lay, path):
 
 
 def overlay(img, calib, side, lay, found, slot_ids):
-    """One camera image with the slots and zone spots drawn at the height of the pieces' top face."""
     vis, ok = img.copy(), 0
 
     def circle(x, y, color, thick, label):
@@ -219,7 +194,6 @@ def view(condition, snapshot):
 
 
 def self_test():
-    """On the synthetic calibration: a small layout passes runner's own check; asking for too much is refused."""
     calib = StereoCalib.load(cameras.SYNTHETIC_CALIB)
     T = robot_frame.load(runner.ROOT / "synthetic" / "robot_frame.json")
     conditions = ["smoke", "correct"]
@@ -245,7 +219,7 @@ def self_test():
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description='Writes layouts/lab.yaml for runner.py.')
     ap.add_argument("--conditions", nargs="+", default=ALL_CONDITIONS, choices=ALL_CONDITIONS,
                     help="which scenarios need room (default: all)")
     ap.add_argument("--bounds", nargs=4, type=float, metavar=("XMIN", "XMAX", "YMIN", "YMAX"),
@@ -261,11 +235,11 @@ def main():
         return view(args.condition, args.snapshot)
     frame = runner.ROOT / "calib_data" / "robot_frame.json"
     if not cameras.CALIB_PATH.exists() or not frame.exists():
-        sys.exit("needs calib_data/calib.json and calib_data/robot_frame.json: do the calib_gui.py and robot_frame.py "
+        sys.exit("needs calib_data/calib.json and calib_data/robot_frame.json: do the calib_app.py and robot_frame.py "
                  "steps first")
     calib, T = StereoCalib.load(cameras.CALIB_PATH), robot_frame.load(frame)
     if calib.T_left_table is None:
-        sys.exit("calib.json has no table pose: capture it in calib_gui.py")
+        sys.exit("calib.json has no table pose: capture it in calib_app.py")
     lay = build(calib, T, args.conditions, "calib_data/robot_frame.json", args.bounds)
     checked(lay, T, args.conditions)
     write(lay, OUT)

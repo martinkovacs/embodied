@@ -8,6 +8,10 @@ You need **two terminal windows**:
 - **Terminal 1 (T1)** runs the arm side, the whole session. Nothing else goes in it.
 - **Terminal 2 (T2)** runs everything else, one program at a time: only one program can use the cameras.
 
+**The flow:** set up and test with the UIs (`calib_app.py` for the cameras in steps 4 and 6, `robot_app.py` for the
+arm in steps 5 and 8), then run the experiment with `runner.py` (steps 9 and 10). robot_app is only for setup and
+testing; runner.py is what a participant sees. Close one program before starting the next.
+
 Everything here is for the lab PC's **Ubuntu 22.04**. Open a terminal with **Ctrl+Alt+T**, a second window with
 **Ctrl+Shift+N** in it. Paste into a terminal with **Ctrl+Shift+V** (Ctrl+V doesn't paste there). In both, first
 `cd ~/embodied`.
@@ -19,8 +23,18 @@ cd ~/embodied
 git pull --autostash
 ```
 
-`--autostash` keeps this PC's own settings (`calib_data/settings.json`) across the pull. If the list of changed
-files it prints has anything under `ros_ws/`, also run `./lab.sh setup` once (a few minutes).
+`--autostash` keeps this PC's own settings (`calib_data/settings.json`) across the pull. Then look at the list of
+changed files it prints:
+
+| Changed | Do this |
+|---|---|
+| anything under `ros_ws/` (e.g. `kinematics.py`, `arm_node.py`, a launch file) | `./lab.sh setup` (rebuilds ros_ws, a few minutes), then restart `./lab.sh arm` (T1) **and** the app in T2: `kinematics.py` is used by both |
+| `requirements.txt` | `./lab.sh setup` (installs the new Python packages) |
+| only `.py` files in the top folder (`robot_app.py`, `auto_sort.py`, `runner.py`, ...) | nothing to build: just restart that program (Ctrl-C, start it again) |
+| only `.md` files | nothing |
+
+Not sure? Run `./lab.sh setup`: it is safe to repeat and ends with the self-tests. A program started before the
+pull keeps running the old code until it is restarted.
 If it stops with *divergent branches*, someone committed on the lab PC itself: don't force anything, ask
 before going on.
 
@@ -39,7 +53,7 @@ missing, run the command it prints (or ask the lab staff), then run `./lab.sh se
 ## 1. Place the cameras (no software)
 
 - **High:** 50 to 65 cm above the table, 35 to 45 cm (horizontally) from the middle of the work area, looking down
-  at it at 50 to 60 degrees. The work area is the ring 100 to 210 mm around the arm's base.
+  at it at 50 to 60 degrees. The work area is the ring about 80 to 300 mm around the arm's base (straight down up to ~210 mm, the gripper leaning out up to 30° beyond).
 - **Both on the same side of the table, 60 to 90 degrees apart** around the work area (one from the front, the
   other from the side), on the side away from the participant. Not facing each other: low cameras facing each
   other see mostly the pieces' sides, and then the two cameras disagree. On one side, both cameras can see the
@@ -130,6 +144,8 @@ Open <http://localhost:8080>.
 ./lab.sh python robot_frame.py
 ```
 
+   The board stays exactly where it was for the table capture: the touches must be on the same surface the cameras
+   were calibrated on. A fit made without the board (or on an old calibration) puts the arm next to the pieces.
 3. Move the arm by hand until the fingertips touch a corner of the board squares. Type that corner's position in mm:
    `x y`, counted from the (0, 0) corner of step 4, in squares times the square size (for 70 mm squares, for
    example `70 140`).
@@ -211,7 +227,68 @@ turns one joint by 0.1 rad, slowly: `1`/`q` joint 1 (base, left/right), `2`/`w` 
 limit, into the table or into the arm itself is refused, with the reason on screen and in the log. **Close
 gripper** is also a button. An arm side started before this version answers `unknown op 'jog'`: restart T1.
 
+**First the Robot tab (setup check), then the Auto tab.** The Robot tab's picture shows, with *Reach + zones* on,
+the grey dashed rings (the arm picks between the inner and outer ring, leaning out up to 30° past ~210 mm; it places only inside the middle ring, straight down, so zone spots stop there) and the Auto zones with the spots it
+can use. Check there, by hand, that everything is right: hover over and pick a few pieces, and look at the zones.
+
+**Zones:** Robot tab. Quickest: with *Reach + zones* on and *A click: chooses a target*, press inside a zone on
+the picture (Top view or Camera) and let go where it should be, at least 25 mm away: it moves there, keeping its size. To fine-tune,
+open *Zones (where Auto puts the pieces)*. Per colour: direction (degrees from straight ahead,
++ to the arm's left, − to its right), ± half width (degrees), and from / to (mm from the arm's base axis). The
+picture follows every change. *spots* is how many places in that zone the arm reaches and both cameras see: it must
+not be 0. Overlapping zones are refused. The Auto tab uses the zones as shown, saved or not; **Save** writes `calib_data/zones.json` so they come back at the next start.
+**Defaults**: blue on the arm's right, green on its left, red in front of it.
+
+**Auto sort** (the arm sorts by itself): in the same `robot_app.py`, the **Auto** tab.
+
+1. Put pieces anywhere inside the grey dashed rings that both cameras see.
+2. Check the coloured outlines on the picture once more: each colour's zone where you want it.
+3. **Air** on, press **Start**: the arm visits each piece slowly, high up, and grips nothing. Every second piece it
+   holds up, and a window asks *"Hello, I can't decide where this belongs. Can you help me?"*: press **Red**,
+   **Green** or **Blue**, and it goes to that zone.
+4. Then Air off and **Start** for real. It stops by itself when every piece is in its zone. **Pause** (also in the
+   question window) finishes the piece in hand, **STOP** halts at once. A missed grip stops the run before anyone is
+   asked: the fingers closed all the way, or the piece is still where it was after its pick. A zone without a free
+   spot stops it before the pick. After *done*, **Start** begins a new run (new log); clear the table first, or the
+   pieces answered into another colour's zone get sorted again. After an error or Pause, **Start** carries on.
+   Each run is logged to `logs/auto_<date>_<time>.jsonl` (picks, questions, answers with reaction time, places).
+
+**The gripper: measure `GRIP_PIECE` once, before the first real Auto run (about a minute).**
+
+`GRIP_PIECE` is not the finger gap. It is the gripper *joint* position a pick closes to: −0.010 is fully closed,
+0.019 fully open. On a pick the fingers close towards it and stop on the piece. Two things depend on it:
+
+- How hard the gripper squeezes. The further `GRIP_PIECE` is below where the fingers touch the piece, the harder the
+  motor pushes. Too far below and the motor fights the piece and can overheat.
+- The empty-gripper check. Auto calls a grip empty when the fingers end within 0.2 mm of `GRIP_PIECE` (`EMPTY_MARGIN`),
+  and then stops before the question. If the "touching the piece" value is that close, every real pick fails with
+  "closed on nothing".
+
+From the ROBOTIS spec (20–75 mm stroke) the fingers should touch a 35 mm piece at about −0.0025. The code's default
+−0.003 is 0.5 mm below that, a light grip; a held piece then ends 0.3 mm clear of the empty line. Soft finger
+pads move the touch value by a millimetre or two, so measure:
+
+1. Arm powered, `./lab.sh arm` running (T1), `robot_app.py` open (T2), **Robot** tab, Air off.
+2. **Open gripper**. Hold a piece upright between the fingers, then **Close gripper**. Wait 2 seconds and write
+   down *gripper: … mm* from the Arm card. That number is the joint value × 1000 (e.g. "−2 mm" = −0.002), not the gap.
+   This is the **touch** value.
+3. Take the piece out, **Open gripper**, then **Close gripper** with nothing inside. Write down that value too.
+   This is the **empty** value (about −10 mm).
+4. Keep `GRIP_PIECE = -0.003` if the touch value is **at least 0.5 mm above it** (e.g. touch −2.5 mm or higher).
+   Otherwise set it 0.5–1 mm below the touch value. Lower grips harder; it must stay above the empty value.
+5. Set it in **both** files: `GRIP_PIECE = ...` in `ros_ws/src/arm_node/arm_node/arm_node.py` and in `robot_app.py`.
+   Restart T1 (`./lab.sh arm`) and the app in T2.
+6. Check with one real pick (Robot tab, click a piece, **Pick**): the piece comes up firmly, and the Arm card shows
+   the gripper stopped near the touch value, not at `GRIP_PIECE`. Then **Open gripper** over the table.
+
+In step 2, Close gripper pushes towards fully closed, so open it again soon after reading the value.
+
+Write the touch value in the lab notes: if the finger pads are ever changed, measure again.
+
 ## 9. Dry run (T2)
+
+Close `robot_app.py` first (Ctrl-C in T2): runner.py needs the cameras. Leave `./lab.sh arm` running in T1.
+runner.py puts the pieces where `layouts/lab.yaml` says (step 7), not in the Auto tab's zones.
 
 ```bash
 ./lab.sh python runner.py --participant TEST --vision cameras --no-speech --air
@@ -280,15 +357,14 @@ The first one that is missing shows where the start broke:
 | No motor LED blinks once when the power is switched on | Power supply or the cable chain between the motors, not software |
 | `home` refuses, "cannot be lifted by a command" | Take the pieces near the arm away, then `./lab.sh cmd '{"op": "wake"}'` |
 | The arm doesn't rise after `ARM SIDE READY` | Read the reason printed there. "controller not running": power and USB of the arm, then restart `./lab.sh arm` |
-| The arm doesn't go to a piece, or Pick is greyed out (`robot_app.py`) | Read "Pick is off: …" under *Target*, or the last lines of `logs/robot_app.log`. `out of reach … mm from the base axis`: keep pieces about 100 to 210 mm from the arm's base. `not within 25 mm of a piece BOTH cameras see`: only pieces both cameras find can be picked; Live detection on, better light or thresholds. The arm side's own answer (`cmd:` and `"failed"` lines) is in the `./lab.sh arm` terminal |
+| The arm doesn't go to a piece, or Pick is greyed out (`robot_app.py`) | Read "Pick is off: …" under *Target*, or the last lines of `logs/robot_app.log`. `out of reach …` says how far the spot is from the arm's base axis and which ring the arm reaches at that height (about 80 to 300 mm; past ~210 mm the gripper leans out, up to 30°); the Auto tab draws that ring. `not within 25 mm of a piece BOTH cameras see`: only pieces both cameras find can be picked; Live detection on, better light or thresholds. The arm side's own answer (`cmd:` and `"failed"` lines) is in the `./lab.sh arm` terminal |
 | A camera won't open | Close `calib_app.py` / `robot_app.py`. Only one program can use a camera at a time |
 | "Cameras found: none" for the Basler cameras (USB) | `echo 'SUBSYSTEM=="usb", ATTRS{idVendor}=="2676", MODE="0666"' \| sudo tee /etc/udev/rules.d/69-basler.rules`, then `sudo udevadm control --reload-rules`, and replug them |
 | Basler cameras not found (network models) | They need an IP on the PC's network: ask the lab staff, or set it in Basler's pylon Viewer |
 | Basler image too dark or colours shifting | Exposure and white balance are automatic: add light, and don't change it during a session |
-| Only one camera available | `calib_gui.py --one-camera` tries out the GUI, but can't be used for the real run |
 | "Camera gave no image" | Plug the two cameras into different USB ports |
 | A colour isn't detected, or a piece is seen twice | Check the lighting, then tune the thresholds under *Thresholds* in calib_app.py's Detection tab (the colour mask shows what passes) and press Save |
-| "Closed on nothing" with a piece in the gripper | Lower `EMPTY_MARGIN` in `arm_node.py`, and restart `./lab.sh arm` |
+| "Closed on nothing" with a piece in the gripper | The touch value is too close to `GRIP_PIECE`: measure again (step 8, *The gripper*) and lower `GRIP_PIECE`, or lower `EMPTY_MARGIN`, in both `arm_node.py` and `robot_app.py`. Restart T1 and T2 |
 | An empty gripper isn't noticed by the arm | Expected for now: the cameras catch the miss. Not yet tuned on the real arm |
 | The fingers hit the table or miss the piece | Press STOP, then adjust `GRASP_Z` in `kinematics.py` and restart `./lab.sh arm` |
 | Anything alarming | Power switch |

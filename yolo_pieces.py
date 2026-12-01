@@ -1,16 +1,4 @@
-"""Piece detection with a trained YOLO pose model: a box per piece in the camera image, with its colour, confidence
-and the centre of its top face.
-
-The model was trained on camera pictures (yolo_capture.py) with three classes, red_cylinder, blue_cylinder and
-green_cylinder; each box holds the whole piece as the camera sees it (top and side), and its one keypoint is the
-centre of the top face. No calibration needed here; pieces.detect_pieces puts that point on the table.
-A plain detection model (no keypoints) works too: its boxes come without a top.
-
-ultralytics (and with it torch) is imported on first use only, so the rest of the app runs without it.
-
-Usage:
-    venv/bin/python yolo_pieces.py samples/pieces_01.jpg [--weights best.pt] [--conf 0.5]
-"""
+# YOLO pose model wrapper: boxes, colours and top-face keypoints per image.
 import argparse
 import os
 import threading
@@ -20,8 +8,6 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-# the trained pose model (best.pt of the training run, optimizer stripped: ultralytics.utils.torch_utils.strip_optimizer);
-# YOLO_WEIGHTS (environment) or --yolo-weights (calib_app.py) points elsewhere
 WEIGHTS = Path(os.environ.get("YOLO_WEIGHTS", Path(__file__).resolve().parent / "models" / "pieces_pose.pt"))
 IMGSZ = 1280            # the size it was trained at
 CONF = 0.5
@@ -42,8 +28,6 @@ class Box:
 
 
 class Detector:
-    """The model, loaded on the first detect() (a few seconds). Thread-safe."""
-
     def __init__(self, weights=WEIGHTS, imgsz=IMGSZ):
         self.weights, self.imgsz = Path(weights), imgsz
         self._model = None
@@ -67,8 +51,6 @@ class Detector:
         return self._model
 
     def detect(self, images, conf=CONF):
-        """Boxes in each BGR image: [[Box], ...], one list per image, most confident first. Images that are None
-        give []. A pose model gives each box its top; a keypoint the model calls hidden gives none."""
         idx = [i for i, im in enumerate(images) if im is not None]
         out = [[] for _ in images]
         if not idx:
@@ -92,7 +74,6 @@ class Detector:
 
 
 def draw(img, boxes):
-    """The boxes on a copy of the image, each with its colour, confidence and top (a dot)."""
     vis = img.copy()
     t = max(2, round(img.shape[1] / 800))
     for b in boxes:
@@ -110,7 +91,7 @@ def draw(img, boxes):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description='YOLO pose model wrapper: boxes, colours and top-face keypoints per image.')
     ap.add_argument("images", nargs="+")
     ap.add_argument("--weights", default=str(WEIGHTS))
     ap.add_argument("--conf", type=float, default=CONF)
