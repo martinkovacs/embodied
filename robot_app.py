@@ -1,28 +1,4 @@
-"""Calibration, detection and robot control (NiceGUI): calib_app.py plus a Robot tab and the arm in the 3D view.
-
-The Setup, Calibration, Detection and 3D tabs are calib_app.py's own (imported, not copied), so both apps read and
-write the same calib_data/ files and behave the same. The robot parts:
-
-  * Robot tab, Arm: wake / home / show / open gripper, STOP, and the arm's state (rosbridge, joints, fingertips).
-    "Air" (on at every start) makes every move the slow dry run: picks and places stop AIR_MM above the table and
-    nothing is gripped. Switch it off on purpose for real picks.
-  * Robot tab, Move a piece: click a piece in the picture to hover over it or pick it up, click a free spot to put
-    it there. The positions go through calib_data/robot_frame.json, exactly as runner.py sends them.
-  * Robot tab, Table -> robot fit: robot_frame.py's touch-point step in the browser. Torque off, touch the
-    fingertips to a board corner, click that corner in the picture (or type it), Add point. From 4 points the fit
-    and its errors show; Save writes robot_frame.json. Touching new corners against a saved fit is the --check.
-  * 3D tab: the arm's live pose from /joint_states, placed with the fit.
-
-The arm is driven only through arm_node's existing /arm/cmd commands (arm_node.py's docstring) over rosbridge,
-like runner.py does; torque off is the same service call as ./lab.sh torque-off. Nothing changes on the ROS side.
-
-Run:  ./lab.sh arm                                   (first terminal: the ROS side)
-      ./lab.sh python robot_app.py                   (then open http://localhost:8082)
-      ./lab.sh python robot_app.py --fake-arm --files 'synthetic/table_left.png,synthetic/scene_left.png' \\
-                                                      'synthetic/table_right.png,synthetic/scene_right.png'
-                                                     (no ROS, no cameras: a simulated arm and image files)
-calib_app.py and this app can't use the cameras at the same time: close one before starting the other.
-"""
+# The lab UI (:8082): setup, calibration, detection, 3D, the arm by hand, and Auto sort.  ./lab.sh python robot_app.py
 import argparse
 import asyncio
 import json
@@ -40,14 +16,16 @@ from nicegui import app, run, ui
 import calib_app as ca
 import pieces
 import robot_frame      # first: puts ros_ws/src/arm_node on sys.path
-from arm_node.kinematics import (FOREARM, GRASP_Z, HOME, J1_X, J2_Z, LIFT, PLACE_Z, SHOW, TOOL, UP_X, UP_Z,  # noqa: E402
-                                 check_rest, fk, ik, jog, rest_moves, travel_moves, vertical, wake_moves)
+import auto_sort
+from arm_node.kinematics import (FOREARM, GRASP_Z, HOME, J1_X, J2_Z, LIFT, PLACE_Z, R_MIN, SHOW, TOOL, UP_X,  # noqa: E402
+                                 UP_Z, TILTS, check_rest, fk, jog, max_r, rest_moves, straight_down, travel_moves,
+                                 vertical, wake_moves)
 from calib_app import SIDES, Engine
 from cameras import ROOT
 
-PORT = 8082             # calib_app.py is 8080, the runner's panel 8081
-# as in arm_node.py (which imports rclpy, so it can't be imported here)
-OPEN, CLOSED = 0.019, -0.01
+PORT = 8082
+OPEN, CLOSED, GRIP_PIECE = 0.019, -0.01, -0.003    # as in arm_node.py
+EMPTY_MARGIN = 0.0002                   # as in arm_node.py
 MAX_SPEED, AIR_SPEED, AIR_MM = 0.6, 0.25, 40.0
 TORQUE_SERVICE = "/dynamixel_hardware_interface/set_dxl_torque"
 TIMEOUT_S = {"wake": 150.0, "torque_on": 160.0, "rest": 120.0}  # a joint-by-joint wake is slow; every other
@@ -57,13 +35,13 @@ JOINT_STALE_S = 1.0
 SNAP_MM = 25.0                          # a click this close to a detected piece means that piece
 SPACING_MM = 40.0                       # runner.py's: room for the open fingers between pieces
 MOVES = ("home", "show", "pick", "place", "wake")   # what "air" slows down (hover and jog are always slow)
+DRAG_MM = 25.0                          # a press and release this far apart on a zone moves it
 JOG_STEP = 0.1                          # rad per key press (arm_node allows up to kinematics.JOG_MAX)
 JOG_KEYS = {"1": (1, 1), "q": (1, -1), "2": (2, 1), "w": (2, -1), "3": (3, 1), "e": (3, -1), "4": (4, 1), "r": (4, -1)}
 LOG = ROOT / "logs" / "robot_app.log"
 
 
 def log(msg):
-    """To the terminal and logs/robot_app.log: every click, command, answer, and why a move was refused."""
     line = f"{time.strftime('%H:%M:%S')} {msg}"
     print(line, flush=True)
     try:
@@ -77,9 +55,6 @@ def log(msg):
 # ---------------------------------------------------------------- the arm's two stand-ins
 
 class RosLink:
-    """arm_node over rosbridge: /arm/cmd out, /arm/status and /joint_states in. Keeps reconnecting by itself (start
-    ./lab.sh arm before or after the app); every (re)connection bumps `epoch`, so a restarted ROS side is noticed."""
-
     real = True
 
     def __init__(self, host):
@@ -103,8 +78,7 @@ class RosLink:
         import roslibpy
         self.rl = roslibpy
         ros = roslibpy.Ros(host=self.host, port=9090)
-        ros.factory.set_max_delay(3.0)  # retry every few seconds, not up to an hour
-        # subscriptions wait for the connection, and roslibpy renews them after a reconnect
+        ros.factory.set_max_delay(3.0)
         self.cmd = roslibpy.Topic(ros, "/arm/cmd", "std_msgs/String")
         self.cmd.advertise()            # now: the first message on a fresh topic can go missing
         roslibpy.Topic(ros, "/arm/status", "std_msgs/String").subscribe(self._on_status)
@@ -161,12 +135,10 @@ class RosLink:
                 pass
 
     def state(self):
-        """(joints or None, gripper position or None, age of the joints in s)."""
         with self.lock:
             return self.q, self.grip, time.monotonic() - self.q_at
 
     def send(self, cmd):
-        """Publish one command; a Future of its final /arm/status answer ({"state": "done" | "failed", ...})."""
         fut = Future()
         if not self.connected:          # roslibpy would queue it and send it on reconnect: a stale command
             fut.set_result({"state": "failed", "reason": "no connection to rosbridge: is ./lab.sh arm running?"})
@@ -179,7 +151,6 @@ class RosLink:
         return fut
 
     def torque_off(self):
-        """./lab.sh torque-off. Blocking; raises if the driver refuses or doesn't answer."""
         if not self.connected:
             raise RuntimeError("no connection to rosbridge")
         svc = self.rl.Service(self.ros, TORQUE_SERVICE, "std_srvs/SetBool")
@@ -190,10 +161,6 @@ class RosLink:
 
 
 class SimLink:
-    """Stands in for rosbridge, arm_node and the arm (--fake-arm): the same commands and answers, moved along the
-    same kinematics paths arm_node plans (kinematics.py), with the joints animated. For trying the app without ROS;
-    it knows nothing about pieces, so a pick moves nothing in the pictures."""
-
     real = False
     label = "simulated arm (--fake-arm)"
     connected = True
@@ -244,7 +211,10 @@ class SimLink:
             res = {"state": "failed", "reason": str(e)}
         with self.lock:
             self.busy = False
-        fut.set_result(res)
+        try:
+            fut.set_result(res)
+        except InvalidStateError:       # cancelled by a STOP meanwhile
+            pass
 
     def _do(self, cmd):
         op, air = cmd["op"], bool(cmd.get("air"))
@@ -264,7 +234,7 @@ class SimLink:
             return self._moves(rest_moves(q, cmd["q"], self.table_z, self.op_xy), AIR_SPEED)
         x, y, z = float(cmd["x"]), float(cmd["y"]), float(cmd["z"])
         if op == "hover":
-            target = vertical(x, y, z + GRASP_Z + LIFT, z + GRASP_Z + LIFT)[0]
+            target = vertical(x, y, z + GRASP_Z + LIFT, z + GRASP_Z)[0]
             visit, self.table_z = max(self.table_z, z), z
             return self._moves(travel_moves(q, target, visit, self.op_xy), speed)
         if op not in ("pick", "place"):
@@ -278,7 +248,7 @@ class SimLink:
         if op == "pick":
             self._grip(OPEN)
         self._moves([descent], speed)
-        self._grip(CLOSED if op == "pick" else OPEN)
+        self._grip(OPEN if op == "place" else GRIP_PIECE + (0 if air else 0.002))   # a piece stops the fingers short
         self._moves([ascent], speed)
         self.op_xy = None
 
@@ -313,7 +283,6 @@ class SimLink:
 # ---------------------------------------------------------------- robot state and commands
 
 def arm_points(q):
-    """The arm's centre line in the robot frame, mm: base, joint2, joint3, joint4, fingertips (as kinematics.fk)."""
     q1, q2, q3, q4 = q
     r2, z2 = UP_X * cos(q2) + UP_Z * sin(q2), J2_Z - UP_X * sin(q2) + UP_Z * cos(q2)
     a = q2 + q3
@@ -324,9 +293,6 @@ def arm_points(q):
 
 
 class Robot:
-    """What the Robot tab shows and does: the table -> robot fit, the commands (one at a time), the target, the
-    fit points. Lives on the UI's event loop; the link does the talking."""
-
     def __init__(self, E: Engine, link):
         self.E, self.link = E, link
         self.path = E.data / "robot_frame.json"     # --files: development data, never the lab's fit
@@ -350,8 +316,6 @@ class Robot:
             log(f"ignoring {self.rest_path}: {e}")
 
     def save_rest(self):
-        """The arm's current joints become the rest pose (works with torque off: lay it there by hand, or let it
-        fold by itself). ValueError without fresh joints, or for a pose no command could reach."""
         q, _ = self.joints()
         if q is None:
             raise ValueError("no fresh /joint_states from the arm")
@@ -377,7 +341,6 @@ class Robot:
         return (q, grip) if q is not None and age < JOINT_STALE_S else (None, grip)
 
     def tip(self):
-        """Fingertips in the robot frame (mm), or None without fresh joints."""
         q, _ = self.joints()
         return None if q is None else np.array(fk(q))
 
@@ -389,13 +352,11 @@ class Robot:
         return np.asarray(p, float) @ Ti[:3, :3].T + Ti[:3, 3]
 
     def reach(self, x, y):
-        """None if the arm can grasp at table (x, y) and stand above it, else why not."""
         if self.T is None:
             return "no table → robot fit yet (Table → robot fit below)"
         rx, ry, rz = self.to_robot(x, y)
         try:
-            ik(rx, ry, rz + GRASP_Z)
-            ik(rx, ry, rz + GRASP_Z + LIFT)
+            vertical(rx, ry, rz + GRASP_Z + LIFT, rz + GRASP_Z)
         except ValueError as e:
             return str(e)
         return None
@@ -406,8 +367,6 @@ class Robot:
         return self.link.connected and not self.busy and not self.torque_off
 
     async def do(self, op, xy=None, **fields):
-        """Send one command (fields: extra ones, e.g. a jog's joint and delta) and wait for its answer; RuntimeError
-        with the reason if it failed."""
         if self.busy:
             raise RuntimeError(f"still running: {self.busy}")
         if self.torque_off and op not in ("torque_on", "stop"):
@@ -444,7 +403,6 @@ class Robot:
             self.torque_off = True
 
     async def stop(self):
-        """(confirmed, reason). Not confirmed: assume the arm may still be moving."""
         try:
             s = await asyncio.wait_for(asyncio.wrap_future(self.link.send({"op": "stop"})), STOP_CONFIRM_S)
         except TimeoutError:
@@ -459,7 +417,6 @@ class Robot:
         self.points.append(((float(x), float(y), 0.0), tuple(float(v) for v in tip)))
 
     def fit(self):
-        """(errors under the saved fit or None, new fit or None, errors under it or None, problem or None)."""
         if not self.points:
             return None, None, None, None
         table, robot = (np.array(v) for v in zip(*self.points))
@@ -491,7 +448,6 @@ class Robot:
 # ---------------------------------------------------------------- picture geometry
 
 def ray_to_plane(view, u, v, z):
-    """Camera image pixel -> table (x, y) where its ray meets the plane at height z (table frame, mm)."""
     ray = cv2.undistortPoints(np.array([[[u, v]]], np.float32), view.K, view.dist).reshape(2)
     d = view.T[:3, :3].T @ np.array([ray[0], ray[1], 1.0])
     c = view.cam_c
@@ -499,7 +455,6 @@ def ray_to_plane(view, u, v, z):
 
 
 def click_to_table(view, kind, u, v):
-    """A click on a picture -> (x, y) on the pieces' top plane, (x, y) on the table plane (z = 0)."""
     if kind == "top":
         top = view.view_to_table(u, v)
         u, v = view.project([[top[0], top[1], view.z]])[0]
@@ -509,14 +464,53 @@ def click_to_table(view, kind, u, v):
 
 
 def to_px(view, kind, xyz):
-    """Table point (mm) -> pixel in the picture (camera image or top view)."""
     u, v = view.project([xyz])[0]
     return view.image_to_view(u, v) if kind == "top" else (u, v)
 
 
 # ---------------------------------------------------------------- UI
 
-def build_ui(E: Engine, R: Robot):
+def make_auto(E: Engine, R: Robot):
+    async def see():
+        fid, t0 = E.frame_id, time.monotonic()
+        while True:
+            d = E.det
+            if d and (E.files or d["key"][0] > fid):
+                found = [(p.color, float(st[0]), float(st[1])) for p, st in d["matched"] if st is not None]
+                others = [(float(p.table_mm[0]), float(p.table_mm[1])) for side in d["lone"] for p in side
+                          if p.table_mm is not None]
+                return found, others
+            if time.monotonic() - t0 > auto_sort.DETECT_TIMEOUT_S:
+                raise RuntimeError(f"no fresh detection in {auto_sort.DETECT_TIMEOUT_S:.0f} s"
+                                   + (f": {E.det_error}" if E.det_error else ": cameras on and calibrated?"))
+            await asyncio.sleep(0.1)
+
+    def spot_ok(x, y):
+        views = E.views
+        if not views or not all(ca.seen_by(v, (x, y, v.z)) for v in views):
+            return False
+        rx, ry, rz = R.to_robot(x, y)
+        try:                            # placed straight down: a tilted descent can clip the piece next to it
+            straight_down(rx, ry, rz + GRASP_Z + LIFT, rz + PLACE_Z)
+            return True
+        except ValueError:
+            return False
+
+    def gripped():                      # after the pick and home: fingers fully closed = nothing in them
+        grip = R.joints()[1]
+        return grip is None or grip > GRIP_PIECE + EMPTY_MARGIN
+    path = E.data / "zones.json"
+    try:
+        zones = auto_sort.load_zones(path)
+    except (ValueError, KeyError, TypeError, json.JSONDecodeError) as e:
+        log(f"ignoring {path}: {e}")
+        zones = None
+    A = auto_sort.Auto(R, see, spot_ok, zones=zones, gripped=gripped)
+    A.zones_path = path
+    return A
+
+
+def build_ui(E: Engine, R: Robot, A: auto_sort.Auto):
     @app.get("/v2img/{name}.jpg")
     def image(name: str, mask: str = "", misses: int = 0, lone: int = 0):    # as calib_app.build_ui's
         try:
@@ -551,6 +545,7 @@ def build_ui(E: Engine, R: Robot):
             t_det = ui.tab("Detection", icon="center_focus_weak")
             t_3d = ui.tab("3D", icon="view_in_ar")
             t_rob = ui.tab("Robot", icon="precision_manufacturing")
+            t_auto = ui.tab("Auto", icon="smart_toy")
 
         with ui.tab_panels(tabs, value=t_setup if E.cams is None else t_cal).classes("w-full bg-transparent"):
             with ui.tab_panel(t_setup):
@@ -564,7 +559,9 @@ def build_ui(E: Engine, R: Robot):
                     d3 = ca.scene_panel(E)
                 arm3d = Arm3D(next(e for e in box.descendants() if isinstance(e, ui.scene)), R)
             with ui.tab_panel(t_rob).classes("p-2"):
-                rob = robot_panel(E, R)
+                rob = robot_panel(E, R, A)
+            with ui.tab_panel(t_auto).classes("p-2"):
+                auto = auto_panel(E, R, A)
 
         def tick():
             tab = tabs.value if isinstance(tabs.value, str) else tabs.value.props["name"]
@@ -590,7 +587,9 @@ def build_ui(E: Engine, R: Robot):
             chip_det.props(f"color={color} text-color=white")
             chip_arm.text, color = arm_chip(R)
             chip_arm.props(f"color={color} text-color=white")
-            E.want_detect = tab in (t_det.props["name"], t_3d.props["name"], t_rob.props["name"]) and det.live.value
+            E.want_detect = A.running or (tab in (t_det.props["name"], t_3d.props["name"], t_rob.props["name"],
+                                                  t_auto.props["name"]) and det.live.value)
+            auto.dialog_tick()      # the question pops up whatever tab is open
             E.want_corners = tab == t_cal.props["name"]
             if tab == t_cal.props["name"]:
                 cal.tick()
@@ -601,6 +600,8 @@ def build_ui(E: Engine, R: Robot):
                 arm3d.tick()
             elif tab == t_rob.props["name"]:
                 rob.tick()
+            elif tab == t_auto.props["name"]:
+                auto.tick()
             if tab != t_rob.props["name"]:
                 rob.kb.value = False    # the arm's keys only work where its state and STOP are on screen
         ui.timer(0.2, tick)
@@ -618,21 +619,24 @@ def arm_chip(R: Robot):
     return "arm: ready" + (" · air" if R.air else " · REAL moves"), "positive" if R.air else "deep-orange"
 
 
-def robot_panel(E: Engine, R: Robot):
+def robot_panel(E: Engine, R: Robot, A: auto_sort.Auto):
     with ui.row().classes("w-full no-wrap gap-3 items-start"):
         with ui.column().classes("flex-1 min-w-0 gap-2"):
             with ui.row().classes("w-full items-center gap-2"):
                 kind = ui.toggle({"top": "Top view", "cam": "Camera"}, value="top").props("dense")
                 side = ui.toggle({"left": "Left", "right": "Right"}, value="left").props("dense")
+                show_zones = ui.switch("Reach + zones", value=True).props("dense")
                 ui.space()
                 hint = ui.label().classes("text-sm text-amber-300")
                 ui.label("A click:").classes("text-sm")
                 mode = ui.toggle({"move": "chooses a target", "fit": "names a board corner"}, value="move") \
                     .props("dense").tooltip("Move a piece, or Table → robot fit")
-            img = ui.interactive_image(events=["click"], sanitize=False).classes("w-full cursor-crosshair")
+            img = ui.interactive_image(events=["mousedown", "mouseup", "click"], sanitize=False).classes("w-full cursor-crosshair")
             ui.label("Coloured circles: pieces both cameras see. Yellow: the chosen piece, cyan: the chosen spot, orange "
-                     "ring: the fingertips (with their height over the table), white dots: the fit points. Needs Live "
-                     "detection on (Detection tab).").classes("text-xs opacity-60")
+                     "ring: the fingertips (with their height over the table), white dots: the fit points. Grey dashed "
+                     "rings: where the arm can pick and place (straight down near it, leaning out up to 30° further away); coloured outlines: the Auto "
+                     "zones, with the spots it can use. Needs Live detection on (Detection tab).") \
+                .classes("text-xs opacity-60")
         with ui.column().classes("w-[440px] shrink-0 gap-3"):
             with ui.card().classes("w-full gap-2"):
                 ui.label("Arm").classes("text-base font-medium")
@@ -645,7 +649,7 @@ def robot_panel(E: Engine, R: Robot):
                     b_torque_on = ui.button("Torque on & home", icon="power", on_click=lambda: cmd("torque_on")) \
                         .props("dense color=warning")
                 with ui.row().classes("w-full items-center gap-2"):
-                    ui.switch("Air (dry run)").bind_value(R, "air").tooltip(
+                    air_sw = ui.switch("Air (dry run)").bind_value(R, "air").tooltip(
                         f"Every move slow; picks and places stop {AIR_MM:.0f} mm above the table, nothing is gripped")
                     air_note = ui.label().classes("text-sm")
                 with ui.row().classes("gap-2"):
@@ -691,8 +695,10 @@ def robot_panel(E: Engine, R: Robot):
                     ui.button(icon="close", on_click=lambda: setattr(R, "target", None)).props("flat dense") \
                         .tooltip("Forget the target")
 
-            # opening the fit switches the clicks to corners, closing it back to targets; the toggle above the picture
-            # shows which, and overrides it
+            with ui.expansion("Zones (where Auto puts the pieces)", icon="dashboard_customize") \
+                    .classes("w-full bg-zinc-900 rounded"):
+                zones = zone_section(R, A)
+
             with ui.expansion("Table → robot fit", icon="architecture",
                               on_value_change=lambda e: mode.set_value("fit" if e.value else "move")) \
                     .classes("w-full bg-zinc-900 rounded"):
@@ -730,13 +736,12 @@ def robot_panel(E: Engine, R: Robot):
                   type="warning" if torque_off else "positive")
 
     async def key(e):
-        """Keyboard control (the Keyboard switch): a held key repeats, but a step only starts once the last one ended."""
         if not kb.value or not e.action.keydown:
             return
         if e.key.escape:               # not space: it would also flip a focused switch
             return await stop()
         k = e.key.name.lower()
-        if R.busy or not R.can_move:
+        if R.busy or not R.can_move or A.running:
             return
         if k in JOG_KEYS:
             joint, sign = JOG_KEYS[k]
@@ -750,12 +755,13 @@ def robot_panel(E: Engine, R: Robot):
     ui.keyboard(key, ignore=["input", "select", "textarea"])
 
     def why_not(op):
-        """None if the op's button works now, else why it is greyed out."""
         t = R.target
         if not R.link.connected:
             return "no rosbridge connection: is ./lab.sh arm running?"
         if R.torque_off:
             return "torque is off: Torque on & home first"
+        if A.running:
+            return "Auto is running (Auto tab)"
         if R.busy:
             return f"still running: {R.busy}"
         if t is None:
@@ -791,13 +797,39 @@ def robot_panel(E: Engine, R: Robot):
             ui.notify(f"The stop wasn't confirmed ({why}): the arm may still be moving. Power switch!",
                       type="negative", multi_line=True, timeout=0, close_button=True)
 
+    drag = {"zone": None, "from": None, "moved": False}
+
+    def drag_zone(e, flat):
+        if e.type == "mousedown":
+            drag.update(zone=None, moved=False)
+            if show_zones.value and mode.value == "move" and R.T is not None and not A.running:
+                drag.update(zone=auto_sort.grab_zone(R.T, *flat, A.zones), **{"from": flat})
+            return True
+        if e.type == "mouseup":
+            c, a = drag["zone"], drag["from"]
+            drag["zone"] = None
+            if c is not None and np.hypot(flat[0] - a[0], flat[1] - a[1]) >= DRAG_MM:
+                new = auto_sort.move_zone(R.T, A.zones[c], a, flat)
+                zones.fill({**A.zones, c: new})
+                drag["moved"] = True
+                log(f"{c} zone dragged to {new}")
+                ui.notify(f"{c} zone: direction {new[0]:.0f}°, {new[2]:.0f}–{new[3]:.0f} mm (Save keeps it)")
+            return True
+        if drag["moved"]:               # the click that ends a drag is not a target click
+            drag["moved"] = False
+            return True
+        return False
+
     def click(e):
         views = E.views
         if views is None:
-            ui.notify("Calibrate first", type="warning")
+            if e.type == "click":
+                ui.notify("Calibrate first", type="warning")
             return
         view = views[SIDES.index(side.value)]
         top, flat = click_to_table(view, kind.value, e.image_x, e.image_y)
+        if drag_zone(e, flat):
+            return
         if mode.value == "fit":         # a click names the board corner the fingertips touch
             fit.pick_corner(*flat)
             return
@@ -859,10 +891,12 @@ def robot_panel(E: Engine, R: Robot):
         return "\n".join(lines)
 
     def overlay(view, k):
-        """SVG on top of the picture: target, fingertips, fit points."""
         w = view.image_size[0] if k == "cam" else view.maps.shape[1]
         s = max(1.0, w / 700)
-        out = []
+        z = Draw(view, k)
+        if show_zones.value:
+            draw_zones(z, R, A)
+        out = z.out
 
         def circle(xyz, r_mm, color, width, label=None, dash=False):
             u, v = to_px(view, k, xyz)
@@ -902,13 +936,14 @@ def robot_panel(E: Engine, R: Robot):
             holding.text = (f"Holding: {R.holding}" + (" (air: nothing gripped)" if R.air else "")) if R.holding else ""
             status.text = status_text()
             torque_banner.set_visibility(R.torque_off)
-            b_torque_on.set_enabled(R.link.connected and not R.busy)
+            b_torque_on.set_enabled(R.link.connected and not R.busy and not A.running)
+            air_sw.set_enabled(not A.running)
             air_note.text = "" if R.air else "REAL moves: picks grip, places let go"
             air_note.classes(replace="text-sm text-red-400 font-medium")
             for b in (b_wake, b_home, b_show, b_open, b_close):
-                b.set_enabled(R.can_move)
+                b.set_enabled(R.can_move and not A.running)
             for b in (b_rest, b_rest_off):
-                b.set_enabled(R.can_move and R.rest is not None)
+                b.set_enabled(R.can_move and not A.running and R.rest is not None)
             b_save_rest.set_enabled(R.joints()[0] is not None and not R.busy)
             rest_note.text = ("rest pose: " + " ".join(f"{v:+.2f}" for v in R.rest) + " rad" if R.rest else
                               "no rest pose saved yet: let the arm fold into its rest (torque off), then Save as rest")
@@ -919,6 +954,7 @@ def robot_panel(E: Engine, R: Robot):
             hint.text = ("Click the board corner the fingertips touch" if mode.value == "fit" else
                          "Click a piece, or a free spot" if E.views is not None else "Calibrate first")
             fit.tick()
+            zones.tick()
             d = E.det
             dkey = d["key"] if d else None
             key = (E.frame_id, dkey, kind.value, side.value)
@@ -934,6 +970,242 @@ def robot_panel(E: Engine, R: Robot):
     panel = Panel()
     panel.kb = kb
     return panel
+
+
+ZONE_SVG = {"red": "#ef4444", "green": "#22c55e", "blue": "#3b82f6"}
+
+
+class Draw:
+    def __init__(self, view, k):
+        self.view, self.k, self.out = view, k, []
+        self.s = max(1.0, (view.image_size[0] if k == "cam" else view.maps.shape[1]) / 700)
+
+    def svg(self):
+        return "".join(self.out)
+
+    def path(self, T, robot_pts, color, width, dash=False, close=False):
+        px = [to_px(self.view, self.k, (*auto_sort.table_xy(T, x, y), 0.0)) for x, y in robot_pts]
+        px = [f"{u:.1f},{v:.1f}" for u, v in px if np.isfinite(u) and np.isfinite(v)]
+        if len(px) > 1:
+            self.out.append(f'<{"polygon" if close else "polyline"} points="{" ".join(px)}" fill="none" '
+                            f'stroke="{color}" stroke-width="{width * self.s:.1f}"'
+                            + (f' stroke-dasharray="{4 * self.s:.0f}"' if dash else "") + "/>")
+
+    def dot(self, xy, r_mm, color, width, dash=False):
+        u, v = to_px(self.view, self.k, (*xy, 0.0))
+        u2, v2 = to_px(self.view, self.k, (xy[0] + r_mm, xy[1], 0.0))
+        if np.isfinite(u) and np.isfinite(v):
+            self.out.append(f'<circle cx="{u:.1f}" cy="{v:.1f}" r="{max(3 * self.s, float(np.hypot(u2 - u, v2 - v))):.1f}" '
+                            f'fill="none" stroke="{color}" stroke-width="{width * self.s:.1f}"'
+                            + (f' stroke-dasharray="{3 * self.s:.0f}"' if dash else "") + "/>")
+
+
+def ring(r, a0=-180.0, a1=180.0, n=72):
+    return [(J1_X + r * cos(np.radians(a)), r * sin(np.radians(a))) for a in np.linspace(a0, a1, n)]
+
+
+def reach_ring(R):
+    if R.T is None:
+        return None
+    rz = robot_frame.to_robot(R.T, (*auto_sort.table_xy(R.T, J1_X, 0.0), 0.0))[2]
+    return R_MIN, max_r(rz + PLACE_Z, rz + GRASP_Z + LIFT, tilts=TILTS[:1]), max_r(rz + GRASP_Z, rz + GRASP_Z + LIFT)
+
+
+def usable_spots(R, A, color):
+    return auto_sort.zone_spots(R.T, color, lambda x, y: not R.reach(x, y) and A.spot_ok(x, y), A.zones)
+
+
+def draw_zones(d, R, A, spots=True):
+    if R.T is None:
+        return
+    for r in reach_ring(R):
+        d.path(R.T, ring(r), "#9ca3af", 1.5, dash=True)
+    for c, (mid, half, r0, r1) in A.zones.items():
+        d.path(R.T, ring(r0, mid - half, mid + half, 20) + ring(r1, mid + half, mid - half, 20), ZONE_SVG[c], 2.5,
+               close=True)
+        for xy in (usable_spots(R, A, c) if spots else ()):
+            d.dot(xy, pieces.PIECE_D_MM / 2, ZONE_SVG[c], 1, dash=True)
+
+
+def auto_panel(E: Engine, R: Robot, A: auto_sort.Auto):
+    with ui.row().classes("w-full no-wrap gap-3 items-start"):
+        with ui.column().classes("flex-1 min-w-0 gap-2"):
+            with ui.row().classes("w-full items-center gap-2"):
+                kind = ui.toggle({"top": "Top view", "cam": "Camera"}, value="top").props("dense")
+                side = ui.toggle({"left": "Left", "right": "Right"}, value="left").props("dense")
+            img = ui.interactive_image(sanitize=False).classes("w-full")
+            ui.label("Coloured outlines: the zones and their spots (check that blue is on the arm's right, green on its "
+                     "left). Grey rings: the arm picks between the inner and outer one (leaning out up to 30° far away), and places "
+                     "only inside the middle one (straight down). White: placed this run, yellow: "
+                     "the piece being moved.").classes("text-xs opacity-60")
+        with ui.column().classes("w-[440px] shrink-0 gap-3"):
+            with ui.card().classes("w-full gap-2"):
+                ui.label("Auto sort").classes("text-base font-medium")
+                ui.label("Blue to the arm's right, green to its left, red in front of it. Pieces can start anywhere "
+                         "both cameras see and the arm reaches. Start sorts them all, then stops.") \
+                    .classes("text-xs opacity-60")
+                with ui.row().classes("w-full items-center gap-2"):
+                    air = ui.switch("Air (dry run)").bind_value(R, "air")
+                    ask = ui.switch("Ask every second piece", value=True,
+                                    on_change=lambda e: setattr(A, "ask_every", auto_sort.ASK_EVERY if e.value else 0))
+                air_note = ui.label().classes("text-sm")
+                with ui.row().classes("gap-2"):
+                    b_start = ui.button("Start", icon="play_arrow", on_click=lambda: A.start()).props("color=positive")
+                    b_pause = ui.button("Pause", icon="pause", on_click=lambda: setattr(A, "pause", True)) \
+                        .tooltip("Finish the piece in hand, then stop")
+                    b_new = ui.button("New run", icon="restart_alt", on_click=lambda: A.reset()).props("flat") \
+                        .tooltip("Forget this run's placed pieces and start a new log")
+                ui.button("STOP", icon="pan_tool", on_click=lambda: stop()).props("color=negative size=lg") \
+                    .classes("w-full")
+                state = ui.label().classes("text-sm whitespace-pre-line font-mono")
+
+    with ui.dialog().props("persistent") as dlg, ui.card().classes("items-center gap-6 p-8"):
+        ui.label(auto_sort.QUESTION).classes("text-2xl text-center max-w-[520px]")
+        with ui.row().classes("gap-4"):
+            for c in auto_sort.COLORS:
+                ui.button(c.capitalize(), on_click=lambda c=c: A.answer(c)).props(f"color={c} size=xl unelevated")
+        with ui.row().classes("gap-2"):
+            ui.button("Pause", icon="pause", on_click=lambda: setattr(A, "pause", True)).props("flat") \
+                .tooltip("Place this piece, then stop")
+            ui.button("STOP", icon="pan_tool", on_click=lambda: stop()).props("color=negative flat")
+
+    async def stop():
+        A.stop()
+        ok, why = await R.stop()
+        R.last = "stop: confirmed" if ok else f"stop: NOT confirmed ({why})"
+        log(f"auto: {R.last}")
+        if not ok:
+            ui.notify(f"The stop wasn't confirmed ({why}): the arm may still be moving. Power switch!",
+                      type="negative", multi_line=True, timeout=0, close_button=True)
+
+    def overlay(view, k):
+        T = R.T
+        if T is None:
+            return ""
+        d = Draw(view, k)
+        draw_zones(d, R, A)
+        for xy in A.placed:
+            d.dot(xy, pieces.PIECE_D_MM / 2 + 3, "#ffffff", 2.5)
+        if A.current and A.running:
+            d.dot(A.current, pieces.PIECE_D_MM / 2 + 6, "#facc15", 3)
+        return d.svg()
+
+    shown = {"key": None, "t": 0.0, "svg": None}
+
+    class Panel:
+        def dialog_tick(self):
+            if A.question and not dlg.value:
+                dlg.open()
+            elif not A.question and dlg.value:
+                dlg.close()
+
+        def tick(self):
+            running = A.running
+            b_start.set_enabled(not running and R.can_move and R.T is not None and E.views is not None)
+            b_start.text = "Continue" if A.state == "paused" else "Start"
+            b_pause.set_enabled(running and not A.pause)
+            b_new.set_enabled(not running)
+            air.set_enabled(not running)
+            ask.set_enabled(not running)
+            air_note.text = ("Air: every move slow, nothing gripped, the pieces stay where they are" if R.air else
+                             "REAL moves: picks grip, places let go")
+            air_note.classes(replace="text-sm " + ("opacity-70" if R.air else "text-red-400 font-medium"))
+            why = ("" if R.T is not None else "no table → robot fit yet (Robot tab)\n") + \
+                  ("" if E.views is not None else "not calibrated (Calibration tab)\n") + \
+                  ("" if R.can_move or running else f"arm: {arm_chip(R)[0]}\n")
+            lines = [f"{A.state}: {A.msg}", f"pieces moved this run: {len(A.placed)}",
+                     *(f"out of reach: {c} at ({x:.0f}, {y:.0f})" for c, x, y, _ in A.out[:5])]
+            if A.log_path:
+                lines.append(f"log: {A.log_path.relative_to(ROOT)}")
+            state.text = why + "\n".join(lines)
+            d = E.det
+            dkey = d["key"] if d else None
+            key = (E.frame_id, dkey, kind.value, side.value)
+            if key != shown["key"] and time.monotonic() - shown["t"] >= 0.15:
+                shown["key"], shown["t"] = key, time.monotonic()
+                k = f"{E.frame_id}-{dkey[0] if dkey else 0}-{dkey[1] if dkey else 0}-{E.params_id}"
+                img.set_source(f"/v2img/{kind.value}_{side.value}.jpg?k={k}&lone=0&misses=0")
+            views = E.views
+            svg = overlay(views[SIDES.index(side.value)], kind.value) if views else ""
+            if svg != shown["svg"]:
+                shown["svg"] = svg
+                img.content = svg
+    return Panel()
+
+
+def zone_section(R: Robot, A: auto_sort.Auto):
+    ui.label("Drag a zone on the picture to move it (press inside it, let go where it should be). Or type: direction "
+             "in degrees from straight ahead, + to the arm's left, − to its right; ±: half the zone's width; from / to: "
+             "mm from the arm's base axis. Changes show at once; Save keeps them.") \
+        .classes("text-xs opacity-60")
+    fields = {}
+    with ui.grid(columns="auto 1fr 1fr 1fr 1fr auto").classes("w-full items-center gap-x-2 gap-y-1"):
+        for h in ("", "direction °", "± °", "from mm", "to mm", "spots"):
+            ui.label(h).classes("text-xs opacity-60")
+        for c in auto_sort.COLORS:
+            ui.label(c).style(f"color: {ZONE_SVG[c]}").classes("font-medium")
+            fields[c] = [ui.number(value=v, step=s, format="%.0f", on_change=lambda _: apply()).props("dense outlined")
+                         for v, s in zip(A.zones[c], (5, 5, 10, 10))]
+            fields[c].append(ui.label().classes("text-sm font-mono"))
+    problems = ui.label().classes("text-sm text-red-400 whitespace-pre-line")
+    with ui.row().classes("items-center gap-2"):
+        b_save = ui.button("Save", icon="save", on_click=lambda: save()).props("dense")
+        b_default = ui.button("Defaults", icon="restart_alt", on_click=lambda: fill(auto_sort.ZONES)).props("dense flat")
+        saved = ui.label().classes("text-xs opacity-70")
+    state = {"saved": dict(A.zones), "counted": None}
+
+    def fill(zones):
+        for c in auto_sort.COLORS:
+            for f, v in zip(fields[c], zones[c]):
+                f.value = v
+        apply()
+
+    def apply():
+        if A.running:
+            return
+        try:
+            new = {c: tuple(float(f.value) for f in fields[c][:4]) for c in auto_sort.COLORS}
+        except (TypeError, ValueError):
+            return          # a field being typed into
+        A.zones = new
+
+    def save():
+        bad = auto_sort.check_zones(A.zones)
+        if bad:
+            ui.notify("Not saved: " + "; ".join(bad), type="negative", multi_line=True)
+            return
+        auto_sort.save_zones(A.zones_path, A.zones)
+        state["saved"] = dict(A.zones)
+        log(f"zones saved to {A.zones_path}: {A.zones}")
+        ui.notify("Zones saved for the next start", type="positive")
+
+    class Section:
+        def tick(self):
+            for c in auto_sort.COLORS:
+                for f in fields[c][:4]:
+                    f.set_enabled(not A.running)
+            b_save.set_enabled(not A.running)
+            b_default.set_enabled(not A.running)
+            key = (tuple(A.zones.items()), None if R.T is None else R.T.tobytes(), int(time.monotonic() // 2))
+            if key != state["counted"]:
+                state["counted"] = key
+                for c in auto_sort.COLORS:
+                    n = len(usable_spots(R, A, c)) if R.T is not None else None
+                    fields[c][4].text = "–" if n is None else str(n)
+                    fields[c][4].classes(replace="text-sm font-mono" + (" text-red-400" if n == 0 else ""))
+            bad = auto_sort.check_zones(A.zones)
+            if R.T is None:
+                bad = ["no table → robot fit yet: the zones can't be placed (Table → robot fit below)", *bad]
+            elif any(f[4].text == "0" for f in fields.values()):
+                bad = [*bad, "a zone with 0 spots: no spot there that the arm reaches and both cameras see"]
+            problems.text = "\n".join(bad)
+            ring_ = reach_ring(R)
+            saved.text = (("unsaved changes" if A.zones != state["saved"] else
+                           f"saved: {A.zones_path.name}" if A.zones_path.exists() else "the defaults (nothing saved)") +
+                          (f" · picks {ring_[0]:.0f}–{ring_[2]:.0f} mm, places up to {ring_[1]:.0f} mm" if ring_ else ""))
+    sec = Section()
+    sec.fill = fill
+    return sec
 
 
 def fit_section(E: Engine, R: Robot):
@@ -1053,7 +1325,6 @@ def fit_section(E: Engine, R: Robot):
         corner = None
 
         def pick_corner(self, x, y):
-            """A click on the table plane -> the nearest board corner (multiples of the square size)."""
             sq = E.square
             self.corner = (round(x / sq) * sq, round(y / sq) * sq)
             fx.value, fy.value = self.corner
@@ -1077,8 +1348,6 @@ def fit_section(E: Engine, R: Robot):
 
 
 class Arm3D:
-    """The arm's live pose in calib_app's 3D view: its centre line as cylinders, in the table frame via the fit."""
-
     RADII = (22, 16, 14, 8)     # mm: base column, upper arm, forearm, gripper
 
     def __init__(self, scene, R: Robot):
@@ -1131,7 +1400,7 @@ class Arm3D:
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description='The lab UI (:8082): setup, calibration, detection, 3D, the arm by hand, and Auto sort.')
     ca.add_source_args(ap)
     ap.add_argument("--port", type=int, default=PORT)
     ap.add_argument("--host", default="localhost", help="rosbridge host (port 9090)")
@@ -1146,7 +1415,7 @@ def main():
     link = SimLink() if args.fake_arm else RosLink(args.host)
     link.start()
     R = Robot(E, link)
-    build_ui(E, R)
+    build_ui(E, R, make_auto(E, R))
     app.on_shutdown(E.disconnect)
     ui.run(title="Calibration + robot", port=args.port, reload=False, dark=True, show=False)
 

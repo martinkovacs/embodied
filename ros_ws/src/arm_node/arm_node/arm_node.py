@@ -1,37 +1,4 @@
-"""Scripted OpenMANIPULATOR-X motions behind /arm/cmd (architecture.md section 3).
-
-/arm/cmd     std_msgs/String JSON  {"id": 7, "op": "pick", "x": 120, "y": -40}   x, y: robot base frame (link1), mm
-              z: table surface height at (x, y), mm, required for pick/place (GRASP_Z etc. are heights above it)
-             op: pick | place | hover (x, y, z) | show | home | open | close | jog (joint, delta) | stop | wake
-                 | rest | torque_on
-             jog: keyboard control, joint 1-4 turned by delta rad (|delta| <= kinematics.JOG_MAX), slowly; refused
-                  past a joint limit, into the table or into the arm itself (kinematics.jog)
-             air: true (optional) makes a dry run of the command: slow, pick / place stop AIR_MM above the piece
-             hover: the fingertips go to the approach height over (x, y), always slowly, and stay there
-             wake: slowly up to home from wherever the arm lies, never lower than it is: straight up like a home
-                   when that works, otherwise joint by joint, which can sweep sideways (startup, clear table)
-             rest (q: [4 joint angles], torque_off: bool): slowly home, then down to q, a saved rest pose (where the
-                   arm lies by itself: robot_app.py saves it), along kinematics.rest_moves. torque_off: true then
-                   turns torque off, with nothing left to fall; it checks the torque service first, so a fake arm
-                   (none) fails before anything moves. Can sweep the table around the arm: clear it
-             torque_on: after a torque off, back to home without restarting the ROS side. The controller still
-                   holds the last command it had before the torque went off, and the driver keeps writing it to the
-                   motors, so turning torque straight back on would snap the arm there. So first a hold goal at
-                   where the limp arm lies now (the arm must lie still: resting, or held still), then torque on,
-                   a check that nothing jumped, then a wake. Fails without the driver's torque service (fake arm).
-/arm/status  std_msgs/String JSON  {"id": 7, "state": "started" | "done" | "failed", "reason": "..."}
-
-One command at a time: another one arriving meanwhile fails with "busy". stop cancels the running motion and
-only answers "done" once the cancellation is confirmed (the controller accepts it, or the goal had already
-terminated, or nothing was running); otherwise it answers "failed" and the reason (rejected / no answer):
-the operator must then assume the arm may still be moving and use the power switch. The running command fails
-with "stopped" either way. Every controller answer is timed out (goal acceptance 5 s; arm result, trajectory
-duration + 5 s; gripper result 5 s; cancel 2 s): a controller that never answers (USB dropout) fails the
-command instead of leaving the node busy for ever, and no later command moves anything until that goal is
-confirmed cancelled.
-
-Run after the ROBOTIS bringup (hardware.launch.py or gazebo.launch.py):  ros2 run arm_node arm_node
-"""
+# ROS 2 node: JSON commands on /arm/cmd -> arm and gripper motions, answers on /arm/status.
 import json
 import time
 from math import isfinite
@@ -54,11 +21,12 @@ from arm_node.kinematics import (GRASP_Z, HOME, LIFT, PLACE_Z, SHOW, jog, rest_m
                                  wake_moves)
 
 JOINTS = ["joint1", "joint2", "joint3", "joint4"]
-OPEN, CLOSED = 0.019, -0.01     # gripper_left_joint limits, m; closing on a piece just stalls on it
-EMPTY_MARGIN = 0.002            # m: tune in the lab: a grasp stalls above CLOSED, a miss closes right to it
+OPEN, CLOSED = 0.019, -0.01
+GRIP_PIECE = -0.003             # a pick closes to the piece, not to CLOSED: measure in the lab
+EMPTY_MARGIN = 0.0002           # closed this near GRIP_PIECE = nothing in the gripper (a held piece stops ~0.5 mm short)
 MAX_SPEED = 0.6                 # rad/s, for the joint that moves most
 AIR_SPEED = 0.25                # rad/s, the same for dry runs and hovers
-AIR_MM = 40.0                   # a dry run's pick / place stops this much higher: fingertips ~45 mm over the table
+AIR_MM = 40.0                   # dry run: picks and places stop this much higher
 MIN_MOVE_S = 1.0
 GOAL_ACCEPT_S = 5.0             # a live controller answers this fast
 CANCEL_ACK_S = 2.0              # stop: how long the controller may take to answer its cancel request
@@ -73,9 +41,6 @@ TORQUE_SETTLE_S = 0.5           # torque_on: after torque on, wait this long, th
 
 
 def trajectory(q_from, points, speed=MAX_SPEED):
-    """[JointTrajectoryPoint] for one trajectory from q_from through points, and its total duration s: per
-    segment max(largest joint delta / speed, 0.05 s), cumulative, scaled up to MIN_MOVE_S. Zero velocity
-    at the ends, central differences in between, so the controller fits smooth splines through all of it."""
     qs = [list(q_from)] + [list(p) for p in points]
     ts = [0.0]
     for a, b in zip(qs, qs[1:]):
@@ -117,17 +82,13 @@ class ArmNode(Node):
     def on_joints(self, msg):
         pos = dict(zip(msg.name, msg.position))
         if not any(j in pos for j in JOINTS):
-            return                      # not about the arm (the gripper's broadcaster publishes too)
-        # fail closed: a partial or non-finite reading (USB dropout) must not become the node's picture of the arm
+            return
         if all(j in pos and isfinite(pos[j]) for j in JOINTS):
             self.q, self.q_at = [pos[j] for j in JOINTS], time.monotonic()
         else:
             self.q = None               # the last full reading may predate the fault: don't move from it
 
     def joints(self):
-        """The current joints, fail closed: RuntimeError without a valid reading younger than JOINT_STALE_S. A
-        stale picture (the controllers died mid-motion, a stop left the arm somewhere) must not become the
-        start of a trajectory, or the clearance checks would be solved against the wrong arm."""
         if self.q is None:
             raise RuntimeError("no valid /joint_states (all reported arm joints, all finite)")
         if (age := time.monotonic() - self.q_at) > JOINT_STALE_S:
@@ -159,10 +120,6 @@ class ArmNode(Node):
             self.reply(cmd, "failed", str(e))
 
     async def on_stop(self, cmd):
-        """Stop cancels the running goal and answers once the cancellation is verified: "done" only when
-        nothing was running or the controller says it cancelled (or had already terminated); "failed" with
-        the reason otherwise, so the operator knows the arm may still be moving. Never raises: a stop has to
-        get through whatever else the node is doing, and it must be answered."""
         self.stopped = True
         try:
             state, reason = await self._stop_outcome()
@@ -171,9 +128,6 @@ class ArmNode(Node):
         self.reply(cmd, state, reason)
 
     async def settle_adrift(self):
-        """A goal that timed out may still run, or a request still be accepted: nothing else may move until the
-        controller confirms it is cancelled. ("done", None) when nothing is adrift, else ("failed", reason), and it
-        stays adrift. A controller that never answers keeps the node refusing until it is restarted."""
         adrift = self.adrift
         if adrift is None:
             return "done", None
@@ -200,8 +154,6 @@ class ArmNode(Node):
             try:                        # bounded like send()'s own acceptance wait, then cancel and verify
                 handle = await self.await_ft(fut, GOAL_ACCEPT_S, "goal acceptance")
             except TimeoutError:
-                # send(), which owns the request, has failed and late-cancels it if it is accepted after all:
-                # nothing was ever confirmed though
                 return "failed", f"stop: goal acceptance still pending after {GOAL_ACCEPT_S:.0f} s"
             except Exception as e:      # no answer to go on: don't claim nothing was accepted
                 return "failed", f"stop: goal request failed, acceptance unknown: {e}"
@@ -210,7 +162,6 @@ class ArmNode(Node):
         return await self.cancelled(handle)
 
     async def cancelled(self, handle):
-        """Cancel one goal and verify it: ("done", None), or ("failed", reason) when the controller refuses."""
         res = await self.await_ft(handle.cancel_goal_async(), CANCEL_ACK_S, "cancel request")
         code = CancelGoal.Response      # old-style names in Humble: the cancel answer's class
         if res.return_code == code.ERROR_NONE and res.goals_canceling:
@@ -254,7 +205,7 @@ class ArmNode(Node):
             if cmd.get("z") is None:
                 raise ValueError("hover needs z (table surface height at (x, y) in the robot frame, mm)")
             table_z = float(cmd["z"])
-            q = vertical(float(cmd["x"]), float(cmd["y"]), table_z + GRASP_Z + LIFT, table_z + GRASP_Z + LIFT)[0]
+            q = vertical(float(cmd["x"]), float(cmd["y"]), table_z + GRASP_Z + LIFT, table_z + GRASP_Z)[0]   # the pick's own tilt
             visit_z, self.table_z = max(self.table_z, table_z), table_z
             await self.travel(q, visit_z)
         elif op in ("pick", "place"):
@@ -272,11 +223,8 @@ class ArmNode(Node):
                 await self.grip(OPEN)       # only now: a still-held piece isn't dropped from the approach height
             await self.move(descent)
             if op == "pick":
-                res = await self.grip(CLOSED)
-                # shortcut: likely never triggers: the controller's default goal_tolerance (10 mm) ends the close
-                # as soon as the jaws pass 0, so the position here is far from CLOSED either way. The runner's
-                # camera check catches a miss. Check the reported position on the real arm before relying on it.
-                if not air and res.result.position <= CLOSED + EMPTY_MARGIN:   # jaws at the limit: nothing there
+                res = await self.grip(GRIP_PIECE)
+                if not air and res.result.position <= GRIP_PIECE + EMPTY_MARGIN:  # shortcut: goal_tolerance 10 mm ends the close early, so this rarely fires; check on the real arm
                     await self.move(ascent)                     # clear the piece level before failing
                     raise RuntimeError("gripper closed on nothing: missed the piece")
             else:
@@ -297,7 +245,6 @@ class ArmNode(Node):
             raise RuntimeError(f"the driver would not turn torque {'on' if on else 'off'}: {res.message}")
 
     async def rest(self, q, torque_off):
-        """Lay the arm down at the rest pose q, then torque off if asked (the docstring's rest)."""
         if q is None:
             raise ValueError("rest needs q: the saved rest pose (robot_app.py: Save as rest)")
         if torque_off:
@@ -310,7 +257,6 @@ class ArmNode(Node):
             await self.set_torque(False)
 
     async def torque_on(self):
-        """Torque back on where the limp arm lies, then wake (the docstring's torque_on)."""
         self.check_torque_service()
         q = list(self.joints())
         # the controller's command := where the arm is: torque on then holds it there instead of snapping back
@@ -331,7 +277,6 @@ class ArmNode(Node):
             await self.move(points)
 
     async def sleep(self, seconds):
-        """rclpy's stand-in for asyncio.sleep: a one-shot timer settles a future."""
         done = rclpy.task.Future(executor=self.executor)
         timer = self.create_timer(seconds, lambda: done.done() or done.set_result(None))
         try:
@@ -341,12 +286,10 @@ class ArmNode(Node):
             self.destroy_timer(timer)
 
     async def travel(self, q, table_z):
-        """Travel move with a clearance check, lifting straight up first when the arm already sits low."""
         for points in travel_moves(self.joints(), q, table_z, self.op_xy):
             await self.move(points)
 
     async def move(self, points):
-        """One multi-point trajectory from where the arm is (per /joint_states) through points."""
         pts, total = trajectory(self.joints(), points, self.speed)
         goal = FollowJointTrajectory.Goal()
         goal.trajectory.joint_names = JOINTS
@@ -367,9 +310,6 @@ class ArmNode(Node):
         return await self.send(self.gripper, goal, GRIP_RESULT_S, "gripper goal")
 
     async def send(self, client, goal, result_timeout, what):
-        """Send one goal, await its acceptance and its result with timeouts: a controller that never answers
-        (USB dropout) is cancelled and the command fails instead of leaving the node busy for ever. stop still
-        cancels the running goal and fails the command with "stopped"."""
         if self.stopped:
             raise RuntimeError("stopped")
         if not client.server_is_ready():
@@ -393,8 +333,6 @@ class ArmNode(Node):
         if not handle.accepted:
             raise RuntimeError("goal rejected")
         self.goal = handle
-        # no cancel here: stop owns the cancel requests (a stop before or during acceptance has just done
-        # one). whatever a stop did, the command fails with "stopped" if the goal so much as reaches the end.
         try:
             res = await self.await_ft(handle.get_result_async(), result_timeout, f"{what} result")
         except TimeoutError as e:
@@ -408,8 +346,6 @@ class ArmNode(Node):
         return res
 
     async def await_ft(self, fut, timeout, what):
-        """Await an rclpy future with a timeout (rclpy coroutines can't use asyncio): a one-shot timer races
-        the future and whichever finishes first settles the shared future. TimeoutError on a silent controller."""
         done = rclpy.task.Future(executor=self.executor)
 
         def settle(*_):                 # future callbacks are called with the future, timers' with nothing

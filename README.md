@@ -11,8 +11,9 @@ ask the participant (*"Is this red?"*). Everything is logged for the trust analy
 
 | Part | Where it runs | Files |
 |---|---|---|
-| Vision: 2 RGB cameras → piece colour + position in table mm | host (the lab PC) | `pieces.py`, `stereo_calib.py`, `calib_gui.py` |
+| Vision: 2 RGB cameras → piece colour + position in table mm | host (the lab PC) | `pieces.py`, `stereo_calib.py`, `calib_app.py` |
 | Table → robot coordinates | host | `robot_frame.py`, `calib_data/robot_frame.json` |
+| One app for all of it: calibration, detection, 3D, the arm by hand, and **Auto** (sorts every piece it sees into colour zones, asking about every second one) | host | `robot_app.py`, `auto_sort.py` |
 | Experiment: trial state machine, scenarios, log, operator panel | host | `runner.py`, `scenarios/`, `layouts/`, `participants.csv` |
 | Spoken answers: microphone → Silero VAD → Canary-1B-v2 (transcribe.cpp) | host | `speech.py`, `models/` |
 | Arm motions: `/arm/cmd` JSON → inverse kinematics → ROBOTIS controllers | ROS 2 (the lab PC, or Docker for a rehearsal) | `ros_ws/src/arm_node/` |
@@ -53,6 +54,7 @@ Self-tests, no ROS needed:
 ```bash
 venv/bin/python runner.py --self-test
 venv/bin/python robot_frame.py --self-test
+venv/bin/python auto_sort.py --self-test
 venv/bin/python speech.py --self-test
 python3 ros_ws/src/arm_node/arm_node/kinematics.py
 ```
@@ -165,6 +167,9 @@ If the link to rosbridge drops, STOP can't reach the arm: the panel says so in r
    OpenMANIPULATOR-X. A differently sized (e.g. 3D-printed) arm needs its own lengths there, measured
    joint axis to joint axis, and `TOOL` measured from joint 4 to the fingertips. Rerun the kinematics
    self-test afterwards.
+   Picks go straight down up to ~210 mm from the base; further out the gripper leans out by the least angle that
+   works, up to `MAX_TILT` (30°), which reaches ~300 mm. Auto places only straight down (`straight_down`), so its
+   zone spots stay within ~210 mm: a tilted descent could clip the piece next to the spot.
 2. **Cameras + table pose.** `./lab.sh python calib_app.py`, Calibration tab: first **Capture view** with the
    checkerboard (9 × 6 inner corners) held at different angles, 6 or more per camera, so each lens is fitted with
    its distortion; views both cameras see fit the stereo geometry too. Then lay the board flat on the table, seen
@@ -188,3 +193,30 @@ If the link to rosbridge drops, STOP can't reach the arm: the panel says so in r
    Check the log and timing.
 
 Safety: keep a torque-off / power switch in reach, and keep speeds low (`MAX_SPEED` in `arm_node.py`).
+
+## Arm commands (`/arm/cmd`)
+
+`arm_node` takes one JSON command at a time on `/arm/cmd` (std_msgs/String) and answers on `/arm/status` with
+`{"id": 7, "state": "started" | "done" | "failed", "reason": "..."}`. Try one with `./lab.sh cmd '{"op": "home"}'`.
+
+`{"id": 7, "op": "pick", "x": 120, "y": -40, "z": 0}`: x, y in the robot base frame (link1), mm; z is the table
+surface height there, required for pick / place / hover.
+
+| op | fields | what it does |
+|---|---|---|
+| `pick`, `place` | x, y, z | over the spot, straight down (or leaning out, see `kinematics.py`), grip / let go, back up |
+| `hover` | x, y, z | fingertips to the approach height over (x, y), slowly, and stay there |
+| `show`, `home` | | carry to the participant (question pose) / to home |
+| `open`, `close` | | the gripper |
+| `jog` | joint (1-4), delta (rad) | keyboard control; refused past a joint limit, into the table or into the arm |
+| `wake` | | slowly up to home from wherever the arm lies, never lower; can sweep sideways |
+| `rest` | q (4 angles), torque_off | slowly home, then down to a saved rest pose; torque_off then lets go (fails on the fake arm). Can sweep the table: clear it |
+| `torque_on` | | after a torque off: hold where the limp arm lies, torque on, check nothing jumped, wake. The arm must lie still |
+| `stop` | | cancel the running motion |
+
+Any command takes `"air": true` for a dry run: slow, and pick / place stop `AIR_MM` above the piece.
+
+A command arriving while another runs fails with `busy`. `stop` answers `done` only once the cancel is
+confirmed. A `failed` stop means the arm may still be moving: use the power switch. Every controller answer is
+timed out (goal 5 s, arm result trajectory + 5 s, gripper 5 s, cancel 2 s), so a USB dropout fails the command
+instead of hanging, and nothing moves again until that goal is confirmed cancelled.

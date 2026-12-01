@@ -1,16 +1,4 @@
-"""Take pictures for YOLO training (NiceGUI): both cameras live, Capture saves one picture from each, Download zip
-gives them all at the end.
-
-The cameras are the ones calib_app.py set up (calib_data/settings.json: left, right, width, height), unless --left /
---right say otherwise. Close calib_app.py first: a camera can only be open in one program.
-
-Pictures go to yolo_data/<session>/ as 0001_left.jpg, 0001_right.jpg, ... (a new session folder per start, or
---session NAME to add to an existing one). Capture: the button or the space bar. Delete last: the last pair, if it
-came out wrong.
-
-Run:  ./lab.sh python yolo_capture.py                   (then open http://localhost:8081)
-      ./lab.sh python yolo_capture.py --left 0 --right 2 --png
-"""
+# Captures camera pictures for YOLO training.
 import argparse
 import threading
 import time
@@ -32,8 +20,6 @@ PREVIEW_W = 960             # the live view is sent this wide; the saved picture
 
 
 class Capturer:
-    """Both cameras, a grab thread for the live view, and the session folder the captures go to."""
-
     def __init__(self, left, right, width, height, folder: Path, ext):
         self.spec = {"left": left, "right": right}
         self.size = width, height
@@ -90,14 +76,12 @@ class Capturer:
         return sorted(self.folder.glob("*_left.*")) + sorted(self.folder.glob("*_right.*"))
 
     def pairs(self):
-        """The capture numbers in the folder, in order."""
         return sorted({int(p.name.split("_")[0]) for p in self.files() if p.name.split("_")[0].isdigit()})
 
     def _last_index(self):
         return max(self.pairs(), default=0)
 
     def capture(self):
-        """A fresh frame from each camera (taken after the click, not the one on screen), saved. Returns the number."""
         with self.lock:
             if not self.cams:
                 raise RuntimeError("cameras not connected")
@@ -124,7 +108,6 @@ class Capturer:
         return n
 
     def make_zip(self):
-        """All of this session's pictures in one zip next to the folder; returns its path."""
         files = self.files()
         if not files:
             raise RuntimeError("no pictures yet")
@@ -237,7 +220,7 @@ def build_ui(C: Capturer):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description='Captures camera pictures for YOLO training.')
     s = load_settings()
     ap.add_argument("--left", default=str(s["left"]), help="left camera: OpenCV index or basler:<serial>")
     ap.add_argument("--right", default=str(s["right"]), help="right camera: OpenCV index or basler:<serial>")

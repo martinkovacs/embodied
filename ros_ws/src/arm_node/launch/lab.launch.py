@@ -1,10 +1,3 @@
-"""The whole ROS side in one launch: the ROBOTIS arm driver, rosbridge (for runner.py) and arm_node.
-
-    ros2 launch arm_node lab.launch.py              # the real arm on /dev/ttyUSB0
-    ros2 launch arm_node lab.launch.py fake:=true   # simulated joints, no arm
-
-./lab.sh arm wraps this (and checks the USB port first).
-"""
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
 from launch.conditions import IfCondition, UnlessCondition

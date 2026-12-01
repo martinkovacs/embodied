@@ -1,9 +1,4 @@
-"""Camera sources + shared settings for the stereo calibration GUI and the runner.
-
-Source is a camera (spec is an OpenCV index, or "basler:<serial number>") or a sorted list of image files
-(spec is a glob), so image files can stand in for the cameras in test mode. Paths are anchored at this folder, so callers don't
-depend on the working directory.
-"""
+# Camera sources (Basler / webcam / image files) and the shared paths and settings.
 import fcntl
 import glob
 import json
@@ -16,10 +11,10 @@ ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "calib_data"
 CALIB_PATH = DATA / "calib.json"
 SETTINGS_PATH = DATA / "settings.json"
-DETECTION_PATH = DATA / "detection.json"                # colour thresholds tuned in calib_gui.py's detection tab
+DETECTION_PATH = DATA / "detection.json"                # colour thresholds tuned in calib_app.py's Detection tab
 SYNTHETIC_CALIB = ROOT / "synthetic" / "calib.json"     # goes with the synthetic renders, whatever the lab calibrated
 SYNTHETIC_BOARD_MM = 0.8                                 # the rendered board's thickness
-TEST_DATA = ROOT / "synthetic" / "gui"                   # calib_gui.py in test mode: never mixes with the lab's DATA
+TEST_DATA = ROOT / "synthetic" / "gui"                   # calib_app.py --files: never mixes with the lab's DATA
 
 STAGES = {"calib": "Calibration pairs", "table": "Table pose", "scene": "Detection scene"}
 # Test mode: image files stand in for the cameras, one left/right set per step (paths relative to ROOT).
@@ -27,17 +22,16 @@ TEST_FILES = {"calib": ("synthetic/calib/left_*.png", "synthetic/calib/right_*.p
               "table": ("synthetic/table_left.png", "synthetic/table_right.png"),
               "scene": ("synthetic/scene_left.png", "synthetic/scene_right.png")}
 DEFAULTS = {"left": "0", "right": "1", "width": 1280, "height": 960,
-            "cols": 9, "rows": 6, "square_mm": 25.0, "board_mm": 0.0, "test_mode": False, "one_camera": False,
+            "cols": 9, "rows": 6, "square_mm": 25.0, "board_mm": 0.0,
             **{f"test_{st}_{side}": TEST_FILES[st][i] for st in STAGES for i, side in enumerate(("left", "right"))}}
 
-BASLER = "basler:"              # Basler cameras are USB3 / GigE Vision, not webcams: OpenCV can't see them, pypylon can
+BASLER = "basler:"
 
 # grab() past the frames a webcam queued while nobody read; a single grab() after a pause returns a stale frame
 FLUSH_FRAMES = 5
 
 
 def basler_devices():
-    """pypylon's device list; empty if pypylon or the cameras aren't there."""
     try:
         from pypylon import pylon
         return pylon.TlFactory.GetInstance().EnumerateDevices()
@@ -46,9 +40,6 @@ def basler_devices():
 
 
 def list_cameras():
-    """[(spec, name)] of the cameras Source can open: Basler cameras, then the V4L2 nodes that capture video. A UVC
-    camera also has a metadata node that OpenCV can't read, so its index in /dev/video* isn't simply the next free
-    number."""
     VIDIOC_QUERYCAP, CAP_VIDEO_CAPTURE = 0x80685600, 0x1
     out = []
     for dev in sorted(glob.glob("/dev/video*"), key=lambda d: int(d.removeprefix("/dev/video"))):
@@ -63,7 +54,6 @@ def list_cameras():
 
 
 def fresh_pair(left, right):
-    """Both frames captured after this call, alternating grabs so the two are as close in time as possible."""
     for _ in range(FLUSH_FRAMES):
         left.grab()
         right.grab()
@@ -71,14 +61,10 @@ def fresh_pair(left, right):
 
 
 def load_settings(path=SETTINGS_PATH) -> dict:
-    """Defaults overridden by the saved settings, or just the defaults if there is no file yet."""
     return {**DEFAULTS, **(json.loads(path.read_text()) if path.exists() else {})}
 
 
 class BaslerCamera:
-    """One Basler camera behind OpenCV's grab / retrieve / release: free-running at full sensor size, grab() waits for
-    the newest frame, retrieve() gives it as BGR. Exposure and white balance run automatically."""
-
     GRAB_TIMEOUT_MS = 2000
 
     def __init__(self, serial):
@@ -99,7 +85,6 @@ class BaslerCamera:
         self.cam.StartGrabbing(pylon.GrabStrategy_LatestImageOnly)
 
     def configure(self):
-        """Best effort, per setting: not every model has every one (a mono camera has no white balance)."""
         def attempt(fn):
             try:
                 fn()
@@ -148,8 +133,6 @@ class BaslerCamera:
 
 
 class Source:
-    """A camera (spec is an index, or BASLER + serial number) or a sorted list of image files (spec is a glob)."""
-
     def __init__(self, spec: str, width: int, height: int):
         self.spec = spec.strip()
         self.cap, self.files, self.idx = None, [], 0
@@ -167,10 +150,6 @@ class Source:
             self.files = sorted(glob.glob(pattern))
             if not self.files:
                 raise RuntimeError(f"no images match {self.spec}")
-
-    @property
-    def is_folder(self):
-        return self.cap is None
 
     def grab(self):
         if self.cap is not None:

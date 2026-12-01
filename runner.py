@@ -1,32 +1,4 @@
-"""Experiment runner (architecture.md sections 5-6): the robot sorts the pieces of a fixed layout into colour
-zones, one piece = one trial, behaving as the condition's script says (correct / mistake / ask), and logs it all.
-
-Per trial attempt: [home] -> detect -> pick -> [ask: show, "Is this <colour>?", wait yes/no] -> place -> home -> verify.
-
-Files:
-  scenarios/<condition>.yaml   slot order + per-trial script
-  layouts/synthetic.yaml       --vision synthetic: piece slots and zone spots (table mm), robot frame file
-  layouts/lab.yaml             --vision cameras: the same for the real table (lab_layout.py writes it)
-  participants.csv             participant -> conditions in the order they run (counterbalancing)
-  audio/ask_<colour>.wav, which.wav, done.wav   the robot's recorded lines (SAY); without them macOS `say` stands in
-  logs/<participant>_<condition>.jsonl         every event; a block that never finished is resumed on the next start
-  logs/<participant>_<condition>/<run>/        trialNN_aA_{before,after}_{left,right}.png, speech/*.wav (A = attempt)
-
-Participant answers come in through Runner.answer(): the operator panel buttons, or speech recognition with the
-speech onset time. Anything unplanned (piece not where the layout says, arm failure, failed verify) halts the trial
-and asks the operator to retry / skip / abort, or accept when the camera missed a piece the arm did place. The
-robot never improvises a question: that would contaminate the conditions. STOP halts the arm; Resume asks the
-operator the same about the interrupted trial, then carries on with the rest of the session.
-
-Usage (from the repo root):
-    venv/bin/python runner.py --participant P00 --vision synthetic|cameras [--block 1] [--arm ros|fake]
-                              [--host localhost]         # rosbridge
-                              [--panel-host 127.0.0.1]   # operator panel on http://127.0.0.1:8081
-                              [--lang en|hu] [--mic N] [--no-speech]   # spoken answers (speech.py), or buttons only
-                              [--no-voice]               # the robot stays silent (logged)
-                              [--air]                    # dry run: slow, fingertips stay high, no piece moves
-    venv/bin/python runner.py --self-test                # every condition: fake arm, synthetic vision, no ROS
-"""
+# Scripted experiment runner with operator panel (:8081).  ./lab.sh run P07, or runner.py --self-test
 import argparse
 import asyncio
 import copy
@@ -50,7 +22,7 @@ import yaml
 import cameras
 import pieces
 import robot_frame
-from arm_node.kinematics import GRASP_Z, HOME, LIFT, PLACE_Z, SHOW, check_travel, ik  # noqa: E402  via robot_frame
+from arm_node.kinematics import GRASP_Z, HOME, LIFT, SHOW, check_travel, ik, vertical  # noqa: E402  via robot_frame
 from stereo_calib import StereoCalib
 
 ROOT = Path(__file__).resolve().parent
@@ -58,7 +30,6 @@ COLORS = ("red", "blue", "green")
 BEHAVIORS = ("correct", "mistake", "ask")
 MATCH_MM = 20.0                 # a detection this close to a slot / spot is the piece there (pieces are 35 mm)
 SPACING_MM = 40.0               # zone spots at least this far from every other spot and slot (centre to centre)
-REACH_Z = (GRASP_Z, PLACE_Z, GRASP_Z + LIFT)   # arm_node's heights: every slot and spot must be reachable at all
 ARM_TIMEOUT_S = 60.0
 STOP_CONFIRM_S = 8.0            # the node's worst case to confirm a stop: GOAL_ACCEPT_S + CANCEL_ACK_S
 PORT = 8081
@@ -68,8 +39,6 @@ PLAYERS = ("pw-play", "paplay", "aplay", "afplay")   # first one installed plays
 
 
 class ArmTimeout(RuntimeError):
-    """arm_node never answered a command. confirmed, reason: how the stop sent after it went."""
-
     def __init__(self, message, confirmed, reason):
         super().__init__(message)
         self.confirmed, self.reason = confirmed, reason
@@ -84,8 +53,6 @@ class Aborted(Exception):
 
 
 def zone_need(order, script, colors):
-    """Spots each zone can need in the worst case: an asked participant may say "no" and name any colour.
-    colors: slot -> colour."""
     need = dict.fromkeys(COLORS, 0)
     for i, slot in enumerate(order, 1):
         b = script.get(i, {"behavior": "correct"})
@@ -95,7 +62,6 @@ def zone_need(order, script, colors):
 
 
 def load_scenario(condition, layout=SYNTHETIC_LAYOUT):
-    """scenarios/<condition>.yaml with a layout and its robot frame, checked (check_scenario)."""
     sc = yaml.safe_load((ROOT / "scenarios" / f"{condition}.yaml").read_text())
     assert sc["condition"] == condition, f"{condition}.yaml says condition {sc['condition']}"
     lay = yaml.safe_load((ROOT / layout).read_text())
@@ -103,9 +69,6 @@ def load_scenario(condition, layout=SYNTHETIC_LAYOUT):
 
 
 def check_scenario(sc, lay, T):
-    """Parsed scenario + layout, checked: ids, script entries, that the arm reaches every slot and spot and travels
-    between them clear of the table, spacing, and room in every zone for the worst case. AssertionError names
-    the slot / spot / zone at fault."""
     slots = {k: (c, float(x), float(y)) for k, (c, x, y) in lay["slots"].items()}
     zones = {c: [tuple(map(float, p)) for p in lay["zones"][c]] for c in COLORS}
     script = {int(k): v for k, v in (sc.get("script") or {}).items()}
@@ -126,11 +89,9 @@ def check_scenario(sc, lay, T):
     above = {}  # the approach pose arm_node travels to and from
     for name, (rx, ry, rz) in robot.items():
         try:
-            for z in REACH_Z:
-                ik(rx, ry, rz + z)
+            above[name] = vertical(rx, ry, rz + GRASP_Z + LIFT, rz + GRASP_Z)[0]    # PLACE_Z lies inside the column
         except ValueError as e:
             raise AssertionError(f"layout {name}: {e}") from None
-        above[name] = ik(rx, ry, rz + GRASP_Z + LIFT)
 
     # travel: every move a trial makes, and the recovery moves home, at the table height arm_node checks it with
     def travel(a, b, q_from, q_to, table_z):
@@ -169,28 +130,24 @@ def check_scenario(sc, lay, T):
 
 
 def nearest(found, x, y):
-    """The detection [(color, x, y)] closest to (x, y) within MATCH_MM, or None."""
     d = [np.hypot(px - x, py - y) for _, px, py in found]
     return found[int(np.argmin(d))] if d and min(d) < MATCH_MM else None
 
 
 class Vision:
-    """Stereo detection with calib_gui.py's calibration and camera settings: [(color, x, y)] table mm + the image
-    pair. Blocking (~1 s): the runner calls detect() in a worker thread."""
-
     def __init__(self, synthetic=False):
         path = cameras.SYNTHETIC_CALIB if synthetic else cameras.CALIB_PATH
         if not path.exists():
-            raise RuntimeError(f"no {path}: run calib_gui.py (stereo calibration + table pose)")
+            raise RuntimeError(f"no {path}: run calib_app.py (stereo calibration + table pose)")
         self.calib = StereoCalib.load(path)
         if self.calib.T_left_table is None:
-            raise RuntimeError(f"{path} has no table pose: run calib_gui.py and capture the table pose")
+            raise RuntimeError(f"{path} has no table pose: run calib_app.py and capture the table pose")
         st = cameras.load_settings()
         made_with = self.calib.cameras
         if not synthetic and made_with and (made_with.get("left"), made_with.get("right")) != (st["left"], st["right"]):
             raise RuntimeError(f"{path} was made with left {made_with.get('left')} / right {made_with.get('right')}, but "
                                f"the cameras are now left {st['left']} / right {st['right']}: capture the table pose "
-                               "again in calib_gui.py (or swap the cameras back)")
+                               "again in calib_app.py (or swap the cameras back)")
         # the synthetic scenes are rendered, not photographed: the colour detector, not the YOLO model trained on photos
         self.params = pieces.load_params(None) | {"yolo": False} if synthetic else pieces.load_params(cameras.DETECTION_PATH)
         b = cameras.SYNTHETIC_BOARD_MM if synthetic else float(st["board_mm"])
@@ -221,9 +178,6 @@ class Vision:
 
 
 class SimWorld(Vision):
-    """The synthetic scene detected once, then kept up to date from the arm's moves: stands in for the cameras
-    while the arm is ROBOTIS fake hardware or Gazebo without cameras, where no image would change."""
-
     def __init__(self):
         super().__init__(synthetic=True)
         self.initial, _ = super().detect()
@@ -245,8 +199,6 @@ class SimWorld(Vision):
 
 
 class RosArm:
-    """arm_node's /arm/cmd + /arm/status over rosbridge. x, y, z robot frame mm (z: the table surface there)."""
-
     def __init__(self, host, air=False):
         import roslibpy
         self.air = air
@@ -295,9 +247,6 @@ class RosArm:
             raise RuntimeError(s.get("reason", s["state"]))
 
     def stop(self):
-        """True if the stop went out. roslibpy would queue it while disconnected and send it on reconnect: worse.
-        Each stop gets its own id, so on_status can match the node's answer instead of every stop looking like
-        id 0: stop_confirm() awaits that answer."""
         if not self.connected:
             return False
         self.n += 1
@@ -310,10 +259,6 @@ class RosArm:
         return True
 
     async def stop_confirm(self):
-        """(True, None) once the latest stop was confirmed: the node's "done" (goal cancelled / already terminated /
-        nothing ran). (False, reason) otherwise: the node failed to cancel, or sent no answer within STOP_CONFIRM_S
-        (its own worst case is GOAL_ACCEPT_S + CANCEL_ACK_S): presume the arm may still move. Only the latest stop
-        counts: an earlier one (a timed-out command's, which nobody awaits) says nothing about this one."""
         if not self.last_stop:
             return False, "no stop sent"
         cid, fut = self.last_stop
@@ -340,10 +285,6 @@ class FakeArm:
 
 
 class Voice:
-    """The robot's lines: audio/ask_<colour>.wav, audio/which.wav, audio/done.wav through the first installed player,
-    else macOS `say` as a stopgap until the WAVs are recorded (one voice, one tempo for every participant).
-    lines: [(key, color or None)] the scenario can say."""
-
     def __init__(self, lines, audio_dir=ROOT / "audio"):
         self.lines, self.dir = lines, Path(audio_dir)
 
@@ -352,7 +293,6 @@ class Voice:
         return p if p.exists() else None
 
     def how(self, key, color=None):
-        """(argv, via, asset) that speaks the line, via "wav" | "say"; (None, None, None) if nothing can."""
         wav, player = self.wav(key, color), next((p for p in map(shutil.which, PLAYERS) if p), None)
         if wav and player:
             return [player, str(wav)], "wav", wav.name
@@ -370,15 +310,10 @@ class Voice:
         return out
 
     def stand_in(self):
-        """The lines that would come from `say` rather than a recording."""
         return [SAY[k].format(color=c) for k, c in self.lines if self.how(k, c)[1] == "say"]
 
 
 class Log:
-    """One JSONL line per event (architecture.md section 6). Appends: a restarted block never loses data. Every
-    record carries this run's id and the attempt; camera images and speech audio go to <log>/<run>/, so a rerun of
-    the same block never overwrites what an earlier run's records point to."""
-
     def __init__(self, path, participant, condition):
         path.parent.mkdir(parents=True, exist_ok=True)
         self.earlier = [json.loads(line) for line in path.read_text().splitlines() if line.strip()] \
@@ -404,7 +339,6 @@ class Log:
                 cv2.imwrite(str(self.media / f"trial{trial:02d}_a{attempt}_{tag}_{side}.png"), img)
 
     def unfinished(self):
-        """The events of the last session in the file if it never logged session_end (crash, kill), else None."""
         starts = [i for i, e in enumerate(self.earlier) if e["event"] == "session_start"]
         if not starts:
             return None
@@ -417,8 +351,7 @@ class Runner:
                  layout=SYNTHETIC_LAYOUT, air=False):
         self.sc = load_scenario(condition, layout)
         self.arm, self.vision, self.auto, self.audio, self.air = arm, vision, auto, audio, air
-        self.info = info or {}                 # how this run is set up, for session_start: vision, arm, language, ...
-        # a dry run has its own log: it is no data, and if cut off it must not offer a real run to resume it
+        self.info = info or {}
         self.log = Log(Path(log_dir) / f"{participant}_{condition}{'_air' if air else ''}.jsonl", participant, condition)
         asked = sorted({self.sc["slots"][self.sc["order"][i - 1]][0]
                         for i, b in self.sc["script"].items() if b["behavior"] == "ask"})
@@ -451,7 +384,6 @@ class Runner:
         self.in_trial = False                  # a crash between trials never opened the next one
 
     def replay(self, events):
-        """Rebuild the zone spots taken and the interrupted trial's state from an unfinished session's events."""
         for e in events:
             d = e["data"]
             if e["event"] == "trial_start":
@@ -476,7 +408,6 @@ class Runner:
 
     # --- input: participant answers (panel or speech) and operator choices ---
     def answer(self, word, source="panel", t=None):
-        """t: time.monotonic() of the speech onset, when the answer comes from speech."""
         if t is not None and self.said_at is not None and t < self.said_at:
             return  # speech that began before the robot's question ended: not an answer to it
         self._resolve("answer", word, source, t)
@@ -500,19 +431,14 @@ class Runner:
             self.prompt = None
 
     async def ask(self, options, color=None):
-        """color: the colour the robot asked about (the speech bridge needs it to read "yes, it's red")."""
         word, source, t = await self._wait("answer", options, "waiting for the participant: " + " / ".join(options),
                                            color=color)
-        # rt_s: end of the robot's question -> start of the participant's speech. Without a speech onset there is
-        # no rt_s, only the experimenter's click time.
         rt = {"rt_s": None, "rt_from": "click", "rt_click_s": round(time.monotonic() - self.said_at, 3)} \
             if t is None else {"rt_s": round(t - self.said_at, 3), "rt_from": "speech_onset", "t_onset": round(t, 3)}
         self.log("participant_answer", answer=word, source=source, **rt)
         return word
 
     async def operator(self, slot, reason):
-        """The operator's call on an interrupted trial (unplanned, stopped, restarted). Returns "retry" (run it again),
-        "verify" (it was placed: go home and look again) or None (skip / accept ended it); abort raises Aborted."""
         while True:
             placing = self.moving == "place"
             options = ("retry", "skip", "abort") + (("accept",) if self.placed or placing else ()) \
@@ -573,8 +499,6 @@ class Runner:
 
     # --- output ---
     async def say(self, key, **kw):
-        """Speak a line. A question that couldn't be spoken is unplanned (unless the voice is off on purpose):
-        an answer to a question the participant never heard isn't data."""
         text = SAY[key].format(**kw)
         argv, via, asset = self.voice.how(key, kw.get("color")) if self.audio else (None, None, None)
         spoken = False
@@ -601,7 +525,6 @@ class Runner:
             raise Unplanned(f'the robot\'s question "{text}" was not spoken ({self.voice_problem})')
 
     async def move(self, op, x=None, y=None):
-        """Arm op at table (x, y) mm, sent with the robot-frame height of the table there. Any failure is unplanned."""
         rx = ry = rz = None
         if x is not None:
             rx, ry, rz = robot_frame.to_robot(self.sc["T"], (x, y, 0.0))
@@ -644,12 +567,11 @@ class Runner:
 
     # --- the experiment ---
     async def trial(self, slot, behavior, verify_only=False):
-        """One attempt. verify_only: the piece was placed but not confirmed, so only home and look again."""
         color, sx, sy = self.sc["slots"][slot]
         self.step = self.moving = None
         self.log("trial_start", slot=slot, color=color, **behavior, **({"verify_only": True} if verify_only else {}))
         self.in_trial = True
-        if not self.at_home:  # first trial, or after a stop / failure: the arm may be anywhere, maybe before a camera
+        if not self.at_home:
             await self.move("home")
             self.step = None  # nothing of the trial itself has happened yet
         if not verify_only:
@@ -682,7 +604,6 @@ class Runner:
         self.in_trial = False
 
     async def trials(self, first, interrupted):
-        """Trials first.. to the end. interrupted: trial `first` was cut off (STOP, restart); the operator decides."""
         sc = self.sc
         for i in range(first, len(sc["order"]) + 1):
             slot = sc["order"][i - 1]
@@ -704,8 +625,6 @@ class Runner:
                     go = await self.operator(slot, f"UNPLANNED: {e}.")
 
     async def run(self, first=1, interrupted=False):
-        """The session, or after a resume its rest. session_end once, when it's done, aborted or broke; a stop
-        (task cancelled) leaves it to be resumed."""
         self.state, end = "running", "error"
         try:
             if not interrupted:
@@ -749,14 +668,10 @@ class Runner:
             self.stop_not_confirmed("stop was not sent")     # the red link-warning situation already says so
 
     def stop_not_confirmed(self, reason):
-        """The operator must not trust the STOP: the arm may still be moving. Only Resume (once the confirm
-        answer came or timed out) carries on, logging the problem."""
         self.stop_problem = reason
         self.status = f"STOP NOT CONFIRMED at trial {self.log.trial}: {reason}"
 
     async def confirm_stop(self):
-        """The node's answer to the last stop: "done" (cancelled, or already finished, or nothing ran) or a
-        failure with the reason. Logged either way; a broken confirm path counts as not confirmed."""
         try:
             confirmed, reason = await self.arm.stop_confirm()
         except Exception as e:
@@ -783,19 +698,12 @@ class Runner:
 
 
 class Speech:
-    """Spoken answers: speech.py's listener (in its own process, so an engine crash leaves the panel buttons working)
-    -> the runner, on the panel's event loop. The listener is muted while the robot speaks. Only a running session is
-    recorded: every utterance is logged with its audio, under the trial and question that were current when it
-    began. One that began after the question ended and clearly matches the awaited answers answers it (auto), or
-    waits for the operator's confirm. An answer the operator clicks is timed from the participant's speech onset when
-    there was one (a transcribed utterance, not a cough-length blip), else it logs the click time only."""
-
     WATCH_S = 0.5
 
     def __init__(self, runner, language="en", auto=True, device=None):
         import speech
         self.match, self.runner, self.auto = speech.match, runner, auto
-        self.heard = None           # the last utterance, for the panel: {"text", "word", "clipped", "t", "said_at", ...}
+        self.heard = None
         self.last_onset = None      # the latest VAD onset, for the panel's "speaking…"
         self.answer_onsets = []     # onsets of utterances that can be answers: what a click is timed from
         self.questions = []         # (said_at, trial) of every line the robot finished: an utterance belongs to the
@@ -872,21 +780,18 @@ class Speech:
             self.loop.call_soon_threadsafe(lambda: self.runner.log("speech_error", error=msg))
 
     def confirm(self):
-        """Answer with the heard word (auto, or the operator's confirm in confirm mode)."""
         h = self.heard
         if h and h["word"] and not h["answered"] and h["said_at"] == self.runner.said_at and self.awaited():
             h["answered"] = True
             self.runner.answer(h["word"], "speech" if self.auto else "speech_confirmed", h["t"])
 
     def operator_answer(self, word):
-        """A panel button: the operator's call, timed from the participant's speech onset when there was one."""
         said = self.runner.said_at
         t = next((t for t in self.answer_onsets if said is not None and t >= said), None)
         self.runner.answer(word, "panel", t)
 
 
 def write_wav(path, audio):
-    """16 kHz float32 mono -> 16-bit WAV. Never overwrites: a file that exists belongs to an earlier record."""
     import wave
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "xb") as f, wave.open(f, "wb") as w:
@@ -912,8 +817,6 @@ def panel(runner, title, host, speech=None):
     @ui.page("/")
     def page():
         ui.query("body").style("font-size: 15px")
-        # title and controls stick to the top, above everything that appears and disappears: STOP never moves or
-        # scrolls away
         with ui.column().classes("sticky top-0 z-10 w-full gap-2 pb-2").style("background: #121212"):
             with ui.row().classes("w-full items-center"):
                 ui.label(title).classes("text-2xl font-medium")
@@ -1086,8 +989,6 @@ def self_test():
         assert len(last(ev, "unplanned")) == 1 and last(ev, "trial_end")[0] == {"skipped": True, "step": None, "moving": None}
         assert len(last(ev, "trial_end")) == len(r.sc["order"])
 
-        # the place fails: it may have put the piece down (accept), the piece may be held (open gripper); skip logs
-        # how far it got
         class PlaceFailsOnce(FakeArm):
             failed = False
 
@@ -1272,8 +1173,6 @@ def self_test():
         assert sorted(e["trial"] for e in ev if e["event"] == "trial_end") == list(range(1, len(r.sc["order"]) + 1))
         assert last(ev, "session_end") == [{"status": "done"}] and len({e["run"] for e in ev}) == 2
 
-        # a stop whose confirm fails: stop_confirm says so, the status and the panel flag carry the warning, and
-        # Resume carries on, logging stop_problem in the resume event and clearing it
         class StopFailsConfirm(FakeArm):
             def __init__(self):
                 self.places = 0
@@ -1349,8 +1248,6 @@ def self_test():
         asyncio.run(resume_blocked())
         assert r.state == "done" and last(events(r), "session_end") == [{"status": "done"}]
 
-        # a pick that fails after dispatch: the piece may be in the gripper, so the prompt offers open gripper
-        # (live), and the same after a replay of a run stopped mid-pick
         class PickFails(FakeArm):
             async def do(self, op, x=None, y=None, z=None):
                 if op == "pick":
@@ -1399,10 +1296,7 @@ def self_test():
         assert last(ev, "operator_override")[0]["choice"] == "retry"
         assert r.state == "done" and last(ev, "session_end") == [{"status": "done"}]
 
-        # a crash between trials (trial_end logged, no trial_start after it): resume just runs the next trial,
-        # with attempt 1, no operator prompt and no skipped record
         def half_log(participant, recs):
-            """An earlier run_id's session: session_start and recs, no session_end (the process died)."""
             run_id = "half"
             path = Path(tmp) / f"{participant}_correct.jsonl"
             base = {"t_wall": "2024-01-01T00:00:00.000+00:00", "t_mono": 1.0, "participant": participant,
@@ -1525,8 +1419,6 @@ def self_test():
         a = last(events(r), "participant_answer")
         assert a == [{"answer": "yes", "source": "speech", "rt_s": 0.25, "rt_from": "speech_onset",
                       "t_onset": round(r.said_at + 0.25, 3)}], a
-        # the speech bridge: a clear answer after the question answers it (auto) and is logged with its audio;
-        # an unclear one waits, and the operator's button gets the speech onset as its reaction time
         from speech import Utterance
 
         async def spoken():
@@ -1561,7 +1453,7 @@ def self_test():
 
 def main():
     os.chdir(ROOT)  # robot_frame uses paths relative to the repo
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description='Scripted experiment runner with operator panel (:8081).')
     ap.add_argument("--participant")
     ap.add_argument("--block", type=int, default=1, help="which of the participant's conditions (1-based)")
     ap.add_argument("--vision", choices=["synthetic", "cameras"], help="required: synthetic images (tracked from the "

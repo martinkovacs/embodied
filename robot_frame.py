@@ -1,24 +1,4 @@
-"""Table frame -> robot base frame (T_robot_table), fitted from table points touched with the fingertips.
-
-Table frame: the one pieces.py reports (chessboard of the table-pose capture: origin at its first inner corner,
-x along the rows, z up), mm. Robot frame: the OMX base (URDF link1), mm, the frame /arm/cmd x, y are in.
-
-Close the gripper and touch the fingertips to 4-6 known table points spread over the work area, e.g. inner
-chessboard corners (multiples of square_mm) with the board still where it was for the table-pose capture. At each
-point type its table "x y"; the script reads /joint_states over rosbridge and runs arm_node's forward kinematics.
-The Kabsch fit goes to calib_data/robot_frame.json. Then --check on new points: accept if every error is < 5 mm.
-Refit whenever the table pose is captured again.
-
-Moving the arm by hand: torque off with
-    ros2 service call /dynamixel_hardware_interface/set_dxl_torque std_srvs/srv/SetBool "{data: false}"
-and afterwards restart the bringup instead of turning torque back on: the arm controller still holds its last
-command and would snap back to it.
-
-Usage:
-    venv/bin/python robot_frame.py [--host localhost]     # fit
-    venv/bin/python robot_frame.py --check
-    venv/bin/python robot_frame.py --self-test
-"""
+# Table -> robot frame fit from fingertip touches.  ./lab.sh python robot_frame.py [--check | --self-test]
 import argparse
 import json
 import sys
@@ -36,7 +16,6 @@ ACCEPT_MM = 5.0
 
 
 def kabsch(src, dst):
-    """Rigid 4x4 T minimising |T src - dst| over paired (N,3) points."""
     cs, cd = src.mean(0), dst.mean(0)
     U, _, Vt = np.linalg.svd((src - cs).T @ (dst - cd))
     R = Vt.T @ np.diag([1.0, 1.0, np.sign(np.linalg.det(Vt.T @ U.T))]) @ U.T
@@ -46,7 +25,6 @@ def kabsch(src, dst):
 
 
 def to_robot(T, p):
-    """Table point(s) (..., 3) mm -> robot base frame mm."""
     return np.asarray(p, float) @ T[:3, :3].T + T[:3, 3]
 
 
@@ -55,7 +33,6 @@ def load(path=PATH):
 
 
 def collect(host):
-    """[(table xyz, fingertip xyz)] for each point touched, typed in interactively."""
     ros = roslibpy.Ros(host=host, port=9090)
     ros.run()
     q = {}
@@ -96,7 +73,7 @@ def self_test():
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description='Table -> robot frame fit from fingertip touches.')
     ap.add_argument("--check", action="store_true", help="measure new points against the saved fit")
     ap.add_argument("--host", default="localhost", help="rosbridge host (port 9090)")
     ap.add_argument("--self-test", action="store_true")

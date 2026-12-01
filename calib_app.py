@@ -1,29 +1,4 @@
-"""Calibration and detection app, version 2 (NiceGUI). Replaces calib_gui.py; same data files, so either one works.
-
-Tabs: Setup (cameras, board) -> Calibration (1: lens views, the board held up at different angles, 6+ per camera,
-which fit each lens with its distortion and, where both cameras see the board, the stereo geometry; 2: the table
-capture, the board flat on the table, which sets the table frame) -> Detection (live view, colour mask, threshold
-sliders, click a piece to tune its colour) -> 3D (cameras, board and pieces in the table frame).
-
-How it is built, so the UI stays simple:
-  * Engine owns the cameras. One thread grabs frames and finds the board in them, another runs the piece detection
-    on the newest frames. The UI only shows their latest results and calls Engine methods.
-  * Pictures are served at full resolution from /v2img/<name>.jpg, so a click on a picture gives camera (or top-view)
-    pixels directly.
-  * The maths lives in stereo_calib.py and pieces.py; the files in calib_data/ are the ones runner.py reads:
-    calib.json (calibration), detection.json (thresholds), settings.json (cameras, board), pairs/ (captures).
-
-Run:  ./lab.sh python calib_app.py                 (then open http://localhost:8080)
-      ./lab.sh python calib_app.py --snapshot calib_data/debug/20261123_171500.zip
-                                           (a debug snapshot, from the Detection tab's bug button: its pictures,
-                                           calibration and settings, as they were)
-      ./lab.sh python calib_app.py --files 'synthetic/table_left.png,synthetic/scene_left.png' \\
-                                           'synthetic/table_right.png,synthetic/scene_right.png'
-                                           (image files instead of cameras, for development; < > step through them)
-      ./lab.sh python calib_app.py --yolo-weights path/to/best.pt
-                                           (the model for the Detection tab's YOLO switch; yolo_pieces.py says
-                                           which one it uses otherwise)
-"""
+# Camera calibration + detection UI (NiceGUI, :8080).  ./lab.sh python calib_app.py
 import argparse
 import copy
 import glob
@@ -58,8 +33,6 @@ LIVE_W = 640            # the live board search runs on a copy this wide
 # ---------------------------------------------------------------- sources
 
 class Files:
-    """Image files standing in for a camera (--files): comma-separated globs, stepped through with step()."""
-
     def __init__(self, patterns):
         self.files = []
         for pat in patterns.split(","):
@@ -88,7 +61,6 @@ class Files:
 
 @dataclass
 class Capture:
-    """One capture: the board's corners in each camera (canonical order), None where it wasn't seen."""
     name: str
     left: np.ndarray | None
     right: np.ndarray | None
@@ -103,7 +75,6 @@ class Capture:
 
 
 def live_corners(img, pattern):
-    """Quick board search on a small copy, for the live view; corners in full-resolution pixels."""
     scale = min(1.0, LIVE_W / img.shape[1])
     gray = cv2.cvtColor(cv2.resize(img, None, fx=scale, fy=scale), cv2.COLOR_BGR2GRAY)
     flags = cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_FAST_CHECK
@@ -112,8 +83,6 @@ def live_corners(img, pattern):
 
 
 def full_corners(img, pattern):
-    """The board's corners at full resolution in canonical order (stereo_calib.canonical_corners), or None. The
-    accurate detector can miss a board the quick one finds (soft images): then the quick corners, refined."""
     c = sc.find_corners(img, pattern)
     if c is None:
         q = live_corners(img, pattern)
@@ -127,9 +96,6 @@ def full_corners(img, pattern):
 
 
 class Engine:
-    """Cameras, captures, calibration and detection. Thread-safe: the UI calls in from its event loop (heavy calls
-    through run.io_bound), the grab and detect threads run on their own."""
-
     def __init__(self, files=None, data=None, yolo_weights=None):
         self.settings = load_settings()
         self.files = files                  # (left patterns, right patterns) instead of cameras
@@ -155,8 +121,7 @@ class Engine:
         self.params = pieces.load_params(self.params_file)
         self.params_id = 0                  # bumps whenever the thresholds change
         self.want_detect = False            # set by the UI: the detection or 3D tab is open and live detection on
-        self.want_corners = True            # set by the UI: the calibration tab is open (the live board search costs
-                                            # a lot of CPU on a slow PC, and only that tab shows it)
+        self.want_corners = True
         self.det = None                     # the latest detection, see detect()
         self.det_error = None
         # the YOLO pose model (Detection tab's YOLO switch): finds the pieces and the centre of each one's top face
@@ -178,14 +143,11 @@ class Engine:
     def save_settings(self):
         if self.files:          # development: the lab's settings stay as they are
             return
-        # this app is two cameras, always: the runner and lab_check read these too
-        self.settings.update(test_mode=False, one_camera=False)
         DATA.mkdir(parents=True, exist_ok=True)
         SETTINGS_PATH.write_text(json.dumps(self.settings, indent=2))
 
     # -- cameras
     def connect(self):
-        """(Re)open both cameras with the current settings. Raises with what's wrong."""
         with self.lock:
             self.disconnect()
             if self.files:
@@ -213,7 +175,6 @@ class Engine:
             self.cams = None
 
     def step(self, d):
-        """--files: the next / previous image pair."""
         with self.lock:
             if self.cams and self.files:
                 for c in self.cams:
@@ -257,7 +218,6 @@ class Engine:
 
     # -- captures and calibration
     def load_captures(self):
-        """The captures saved in calib_data/pairs (from earlier sessions too), corners found again (slow)."""
         self.loading = True
         try:
             caps = []
@@ -276,9 +236,6 @@ class Engine:
             self.loading = False
 
     def capture(self, table=False):
-        """Capture the current frames: a lens view (the board held up at some angle; one camera seeing it is
-        enough), or with table=True the table capture (the board flat on the table, both cameras must see it; it
-        gets the star). Returns the Capture, or None if the board isn't seen (by both cameras, for the table)."""
         with self.lock:
             fl, fr = self.frames
         if fl is None:
@@ -325,15 +282,10 @@ class Engine:
             self.calibrate()
 
     def table_capture(self):
-        """The capture that sets the table pose: the one with the star (Capture table sets it)."""
         with self.lock:
             return next((c for c in self.captures if c.both and c.name == self.table_name), None)
 
     def calibrate(self):
-        """Each lens from every capture that camera saw the board in (stereo_calib.calibrate_lens: the full model,
-        distortion too, from FULL_MODEL_VIEWS views on), then, with a table capture, the table pose and the stereo
-        geometry (stereo_calib.stereo_from_table: from every capture both cameras saw). Saves calib.json only with a
-        table capture. E.result = {"lens": side -> (model, views, rms), "check": stereo_from_table's or None}."""
         tc = self.table_capture()
         with self.lock:
             if not self.captures:
@@ -373,7 +325,6 @@ class Engine:
         self._build_views()
 
     def calib_status(self):
-        """(chip text, colour) for the header: calibrated only with both lenses fully fitted and the table captured."""
         if self.loading:
             return "loading captures…", "grey"
         if self.calib is None or self.calib.T_left_table is None:
@@ -383,13 +334,11 @@ class Engine:
         r = self.result
         if r is not None and r["check"] is not None:
             full = all(r["lens"][s][0] == "full" for s in SIDES)
-        else:   # the saved calib.json, from earlier: a lens without distortion was fitted from too few views
+        else:
             full = all(np.any(np.asarray(getattr(self.calib, s).dist) != 0) for s in SIDES)
         return ("calibrated", "positive") if full else (f"rough: under {sc.FULL_MODEL_VIEWS} lens views", "warning")
 
     def _build_views(self):
-        """The top views from the calibration. A calibration they can't be made from (views_error says why) leaves
-        none, as without a calibration: the app still opens, so the cameras can be calibrated again."""
         views = err = None
         if self.calib is not None and self.calib.T_left_table is not None:
             b = float(self.settings["board_mm"])
@@ -402,8 +351,6 @@ class Engine:
             self.views, self.views_error = views, err
 
     def board_outline(self):
-        """The board's four outer inner corners in the table frame, mm (4, 2): where the left camera saw them in the
-        table capture, on the table plane (the table frame's y may run either way along the board)."""
         tc = self.table_capture()
         if tc is None or self.calib is None:
             return None
@@ -420,10 +367,6 @@ class Engine:
 
     # -- debug snapshot
     def snapshot(self, note=""):
-        """Everything about the detection as it is now, to look at away from the lab: both camera pictures, the
-        calibration, the settings (saved or not), the detection drawn on the pictures, the colour masks, and a report
-        of every piece found, unpaired, outside the other camera's view, or nearly found. A folder in <data>/debug/
-        and a zip of it. Returns (zip path, one-line summary). Reopen it with --snapshot."""
         with self.lock:
             frames, calib, views = self.frames, self.calib, self.views
             params = copy.deepcopy(self.params)
@@ -498,8 +441,6 @@ class Engine:
         return bool(self.params.get("yolo"))
 
     def set_yolo(self, on):
-        """YOLO finds the pieces and their top-face centres (pieces.yolo_pieces); off: the colour detector. A threshold
-        like the others: Save keeps it, and the runner and robot_app then use it too."""
         self.set_param(lambda p: p.update(yolo=bool(on)))
         with self.lock:
             self.det = self.det_error = None
@@ -527,7 +468,6 @@ class Engine:
             done = key
 
     def set_param(self, fn):
-        """Change the thresholds: fn(params) edits them in place."""
         with self.lock:
             fn(self.params)
             self.params_id += 1
@@ -542,10 +482,6 @@ class Engine:
             pieces.save_params(self.params_file, self.params)
 
     def teach(self, side, kind, u, v, color=None):
-        """A click on a piece's top in a picture (kind "cam": camera pixel, "top": top-view pixel): widen its
-        colour's thresholds so it passes, lower the rim / fill minimum that keeps that piece out (not below 0.3), and
-        say what still does (pieces.probe). The detection thread shows the result. Returns a message; raises
-        ValueError if the spot isn't a coloured piece."""
         with self.lock:
             views, frames = self.views, self.frames
             params = copy.deepcopy(self.params)
@@ -565,8 +501,6 @@ class Engine:
                                       np.full(16, view.z)])
             r = float(np.clip(np.hypot(ring[:, 0] - u, ring[:, 1] - v).min(), 4, 150)) if np.isfinite(ring).all() else 15.0
             color, changed = pieces.teach(img, u, v, r, params, color)
-        # this piece's own scores with the widened colours: lower the rim / fill minimum it misses (not below 0.3),
-        # and say what still keeps it out
         top = view.warp(img)
         tu, tv = (u, v) if kind == "top" else view.image_to_view(u, v)
         pr = pieces.probe(top, view, tu, tv, params)
@@ -594,7 +528,6 @@ class Engine:
 
 
 def seen_by(view, xyz):
-    """Is the table point (mm) inside this camera's top view, i.e. in its picture?"""
     u, v = (xyz[0] - view.x0) * view.ppm, (view.y1 - xyz[1]) * view.ppm
     h, w = view.maps.shape[:2]
     if not (0 <= u < w and 0 <= v < h):
@@ -605,17 +538,12 @@ def seen_by(view, xyz):
 
 
 def detect(frames, views, calib, params):
-    """Both cameras' pieces, paired: {"matched": [(left Piece, table xyz or None)], and per camera (left, right):
-    "found", "misses" (near misses), "tops" (top views), "lone" (pieces only that camera sees), "raw" (found, before
-    dropping the ones outside the other camera's view)}."""
     def one(i):
         top, misses = views[i].warp(frames[i]), []
         return pieces.detect_pieces(frames[i], views[i], params=params, rejected=misses, top=top), misses, top
     with ThreadPoolExecutor(2) as pool:
         (pl, ml, tl), (pr, mr, tr) = pool.map(one, (0, 1))
     raw = (pl, pr)
-    # only where both cameras look: a detection the other camera can't see can never be confirmed (that's where
-    # the background, walls and cloth come in)
     pl = [p for p in pl if seen_by(views[1], p.table_mm)]
     pr = [q for q in pr if seen_by(views[0], q.table_mm)]
     matched = pieces.matched_pieces(calib, pl, pr, max_mm=params["match_mm"], max_dz=params["max_dz_mm"])
@@ -637,7 +565,6 @@ def detect(frames, views, calib, params):
 
 
 def code_version():
-    """The git commit this runs, + "with changes" if files differ from it: which code a snapshot came from."""
     try:
         rev = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True,
                              timeout=5).stdout.strip()
@@ -650,13 +577,10 @@ def code_version():
 
 # ---------------------------------------------------------------- pictures
 
-_edges_cache = {}      # side -> (key, picture): the edge view, made once per detection (it takes a moment)
+_edges_cache = {}
 
 
 def picture(E: Engine, name, mask=None, misses=False, lone=False):
-    """One picture for the UI as BGR: calib_<side> (live, board corners, coverage, table axes), cam_<side>
-    (detection on the camera image), top_<side> (detection on the top view), edges_<side> (the edges the detector
-    sees on the top view, with each piece's rim test: pieces.draw_edges). None if there's nothing to show."""
     kind, side = name.split("_")
     i = SIDES.index(side)
     with E.lock:
@@ -680,15 +604,13 @@ def picture(E: Engine, name, mask=None, misses=False, lone=False):
             cam, T = pieces.camera_table_pose(calib, side)
             vis = sc.draw_axes(vis, T, cam, length_mm=3 * E.square)
         return vis
-    base = frames[i]       # always the live frame: the latest detection is drawn on it, a moment old at most
+    base = frames[i]
     if base is None:
         return None
     view = views[i] if views else None
     if kind == "edges":
         if view is None:
             return None
-        # on the frame the detection ran on, so the rim dots match its pieces; without a detection, the live frame
-        # every 2 s
         key = (det["key"], E.params_id) if det else ("live", E.params_id, int(time.monotonic() // 2))
         hit = _edges_cache.get(side)
         if hit and hit[0] == key:
@@ -1184,7 +1106,6 @@ def detection_panel(E):
 
 
 def threshold_sliders(E):
-    """Sliders bound to E.params through E.set_param. load() puts the current values back (after a click-to-tune)."""
     widgets = {}
     with ui.column().classes("w-full gap-1"):
         for name, c in E.params["colors"].items():
@@ -1388,7 +1309,7 @@ def engine_from_args(args):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description='Camera calibration + detection UI (NiceGUI, :8080).')
     add_source_args(ap)
     ap.add_argument("--port", type=int, default=PORT)
     ap.add_argument("--yolo-weights", metavar="PT", help=f"the YOLO model for the Detection tab's YOLO switch "
