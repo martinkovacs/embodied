@@ -17,8 +17,8 @@ from std_msgs.msg import String
 from std_srvs.srv import SetBool
 from trajectory_msgs.msg import JointTrajectoryPoint
 
-from arm_node.kinematics import (GRASP_Z, HOME, LIFT, PLACE_Z, SHOW, jog, rest_moves, travel_moves, vertical,
-                                 wake_moves)
+from arm_node.kinematics import (GRASP_Z, HOME, LIFT, PLACE_RISE, PLACE_Z, SHOW, jog, rest_moves, rise, travel_moves,
+                                 vertical, wake_moves)
 
 JOINTS = ["joint1", "joint2", "joint3", "joint4"]
 OPEN, CLOSED = 0.019, -0.01
@@ -246,6 +246,10 @@ class ArmNode(Node):
                     await self.move(ascent)     # still holding the piece: up with it before failing
                     raise
             await self.move(ascent)
+            if op == "place":              # higher before swinging over the placed pieces
+                extra = rise(x, y, ascent[-1], up_z, up_z + PLACE_RISE)
+                if extra:
+                    await self.move(extra)
             self.op_xy = None
         else:
             raise ValueError(f"unknown op {op!r}")

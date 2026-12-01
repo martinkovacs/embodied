@@ -17,9 +17,9 @@ import calib_app as ca
 import pieces
 import robot_frame      # first: puts ros_ws/src/arm_node on sys.path
 import auto_sort
-from arm_node.kinematics import (FOREARM, GRASP_Z, HOME, J1_X, J2_Z, LIFT, PLACE_Z, R_MIN, SHOW, TOOL, UP_X,  # noqa: E402
-                                 UP_Z, TILTS, check_rest, fk, jog, max_r, rest_moves, straight_down, travel_moves,
-                                 vertical, wake_moves)
+from arm_node.kinematics import (FOREARM, GRASP_Z, HOME, J1_X, J2_Z, LIFT, PLACE_RISE, PLACE_Z, R_MIN, SHOW, TOOL,  # noqa: E402
+                                 UP_X, UP_Z, TILTS, check_rest, fk, jog, max_r, rest_moves, rise, straight_down,
+                                 travel_moves, vertical, wake_moves)
 from calib_app import SIDES, Engine
 from cameras import ROOT
 
@@ -251,6 +251,10 @@ class SimLink:
         self._moves([descent], speed)
         self._grip(OPEN if op == "place" else GRIP_PIECE + (0 if air else 0.002))   # a piece stops the fingers short
         self._moves([ascent], speed)
+        if op == "place":                  # as arm_node: higher before swinging away
+            extra = rise(x, y, ascent[-1], up, up + PLACE_RISE)
+            if extra:
+                self._moves([extra], speed)
         self.op_xy = None
 
     def _moves(self, moves, speed):

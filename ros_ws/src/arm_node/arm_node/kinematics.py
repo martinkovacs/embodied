@@ -10,6 +10,7 @@ R_MIN = 80.0                    # closer to the base the fingers hit it
 GRASP_Z = 5.0                   # fingertips just above the table, fingers around most of the 30 mm piece
 PLACE_Z = GRASP_Z + 3.0         # release a little above where it was picked up
 LIFT = 60.0                     # approach and retreat this much above GRASP_Z, clear of the 30 mm pieces
+PLACE_RISE = 50.0               # after a place, up this much more before swinging away, clear of the pieces
 CLEAR = 45.0                    # fingertips stay this high while travelling
 MAX_TILT = 30                   # degrees: far spots get the gripper leaning out from straight down, at most this
 TILTS = [radians(d) for d in range(MAX_TILT + 1)]    # tried in order: the least tilt that works wins
@@ -107,6 +108,25 @@ def vertical(x, y, z_from, z_to, step=5.0):
 def straight_down(x, y, z_from, z_to, step=5.0):     # placing: a tilted descent can clip the piece next to it
     n = ceil(abs(z_to - z_from) / step)
     _column(x, y, [z_from + (z_to - z_from) * i / max(n, 1) for i in range(n + 1)], TILTS[:1])
+
+
+
+def rise(x, y, q, z_from, z_to, step=5.0):     # straight up from q, keeping its tilt, as high toward z_to as reachable
+    for t in TILTS:
+        try:
+            if max(abs(a - b) for a, b in zip(_ik(x, y, z_from, t), q)) < 1e-6:
+                break
+        except ValueError:
+            pass
+    else:
+        return []
+    out, n = [], ceil(abs(z_to - z_from) / step)
+    for i in range(1, n + 1):
+        try:
+            out.append(_ik(x, y, z_from + (z_to - z_from) * i / n, t))
+        except ValueError:
+            break
+    return out
 
 
 LIFT_RECOVERY = "hold the arm, ./lab.sh torque-off, move it up by hand, then restart ./lab.sh arm"
@@ -294,6 +314,15 @@ if __name__ == "__main__":
         pass
     else:
         raise AssertionError("straight_down past its edge")
+    for r, need in ((90, 50), (150, 50), (180, 50), (down, 25), (280, 0)):     # after a place, the lab table 33 mm
+        tz = -33.0                                                              # below the robot's 0: straight up,
+        up = tz + GRASP_Z + LIFT                                                # same tilt, at least `need` mm
+        q = vertical(J1_X + r, 30, tz + PLACE_Z, up)[-1]
+        pts = rise(J1_X + r, 30, q, up, up + PLACE_RISE)
+        assert all(abs(fk(p)[0] - J1_X - r) < 0.5 and abs(fk(p)[1] - 30) < 0.5 for p in pts), r
+        assert (fk(pts[-1])[2] - up if pts else 0) >= need - 0.5, (r, len(pts))
+        assert all(abs(sum(p[1:]) - sum(q[1:])) < 1e-6 for p in pts), r
+    assert rise(J1_X + 150, 0, HOME, 50, 100) == []     # not on that spot's column: nothing
     tilts = []
     for r in (215.0, 250.0, 280.0, edge):
         for yaw in (-1.0, 0.0, 1.0):
