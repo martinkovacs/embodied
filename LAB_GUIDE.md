@@ -271,13 +271,15 @@ either way.
 
 - How hard the gripper squeezes. The further `GRIP_PIECE` is below where the fingers touch the piece, the harder the
   motor pushes. Too far below and the motor fights the piece and can overheat.
-- The empty-gripper check. Auto calls a grip empty when the fingers end within 0.2 mm of `GRIP_PIECE` (`EMPTY_MARGIN`),
+- The empty-gripper check. Auto calls a grip empty when the fingers end within 1 mm of `GRIP_PIECE` (`EMPTY_MARGIN`),
   and then stops before the question. If the "touching the piece" value is that close, every real pick fails with
   "closed on nothing".
 
-The lab gripper runs on its own measured range (*The lab gripper* above), so ROBOTIS' numbers don't say where its
-fingers touch a piece: the default −0.003 came from them, and with the lab range a held piece read at or below the
-empty line ("closed on nothing" after a good pick). Measure the touch value:
+**Measured 2026-12-01 on the lab gripper (its own range, *The lab gripper* above): touch −6 mm, empty −10 mm, so
+`GRIP_PIECE = -0.008`, `EMPTY_MARGIN = 0.001`** (empty line at −7 mm, 1 mm from a held piece and from an empty grip).
+The earlier −0.003 came from ROBOTIS' range: above the touch value, the fingers never squeezed and a held piece read
+as empty ("closed on nothing" after a good pick). Measure again only if the fingers, their pads or the gripper's
+range change:
 
 1. Arm powered, `./lab.sh arm` running (T1), `robot_app.py` open (T2), **Robot** tab, Air off.
 2. **Open gripper**. Hold a piece upright between the fingers, then **Close gripper**. Wait 2 seconds and write
@@ -285,9 +287,9 @@ empty line ("closed on nothing" after a good pick). Measure the touch value:
    This is the **touch** value.
 3. Take the piece out, **Open gripper**, then **Close gripper** with nothing inside. Write down that value too.
    This is the **empty** value (about −10 mm).
-4. Keep `GRIP_PIECE = -0.003` if the touch value is **at least 0.5 mm above it** (e.g. touch −2.5 mm or higher).
-   Otherwise set it 0.5–1 mm below the touch value. Lower grips harder; it must stay above the empty value.
-5. Set it in **both** files: `GRIP_PIECE = ...` in `ros_ws/src/arm_node/arm_node/arm_node.py` and in `robot_app.py`.
+4. Set `GRIP_PIECE` 2 mm below the touch value, and `EMPTY_MARGIN` to half the gap between them (1 mm). Lower grips
+   harder; it must stay above the empty value. The motor's current limit (300) keeps the squeeze from overloading it.
+5. Set both in **both** files: in `ros_ws/src/arm_node/arm_node/arm_node.py` and in `robot_app.py`.
    Restart T1 (`./lab.sh arm`) and the app in T2.
 6. Check with one real pick (Robot tab, click a piece, **Pick**): the piece comes up firmly, and the Arm card shows
    the gripper stopped near the touch value, not at `GRIP_PIECE`. Then **Open gripper** over the table.

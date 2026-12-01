@@ -22,9 +22,9 @@ from arm_node.kinematics import (GRASP_Z, HOME, LIFT, PLACE_Z, SHOW, jog, rest_m
 
 JOINTS = ["joint1", "joint2", "joint3", "joint4"]
 OPEN, CLOSED = 0.019, -0.01
-GRIP_PIECE = -0.003             # a pick closes to the piece, not to CLOSED: measure in the lab
+GRIP_PIECE = -0.008             # a pick closes to here: 2 mm past where a piece stops the lab fingers (-6 mm), firm
 GRIP_SLACK = 0.005              # m: a gripper reading further outside CLOSED..OPEN is a motor turn off: refused
-EMPTY_MARGIN = 0.0002           # closed this near GRIP_PIECE = nothing in the gripper (a held piece stops ~0.5 mm short)
+EMPTY_MARGIN = 0.001            # ended within this of GRIP_PIECE = nothing held: the line (-7 mm) sits 1 mm from both
 MAX_SPEED = 0.6                 # rad/s, for the joint that moves most
 AIR_SPEED = 0.25                # rad/s, the same for dry runs and hovers
 AIR_MM = 40.0                   # dry run: picks and places stop this much higher
