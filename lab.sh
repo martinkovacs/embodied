@@ -142,6 +142,10 @@ cmd_arm() {
     else
         [ -e "$PORT" ] || die "$PORT doesn't exist: is the arm's USB adapter plugged in and powered?"
         [ -r "$PORT" ] && [ -w "$PORT" ] || die "no permission on $PORT. Run: ./lab.sh usb"
+        # the gripper motor forgets its turn when switched off: on again half open, it would read a turn off
+        dxl_sdk
+        env -u PYTHONPATH -u LD_LIBRARY_PATH venv/bin/python ros_ws/src/arm_node/arm_node/gripper.py --fix-turn \
+            || echo "(the gripper then refuses to move: see the warning above)"
     fi
     ros2 daemon stop >/dev/null 2>&1 || true    # a daemon left over from a killed session answers nothing, and
                                                 # the readiness check below would never see the controllers

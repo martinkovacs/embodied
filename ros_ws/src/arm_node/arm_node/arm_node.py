@@ -323,9 +323,9 @@ class ArmNode(Node):
         if not (isfinite(g) and CLOSED - GRIP_SLACK <= g <= OPEN + GRIP_SLACK):
             raise RuntimeError(
                 f"the gripper reads {g * 1000:.0f} mm, outside its "
-                f"{CLOSED * 1000:.0f} to {OPEN * 1000:.0f} mm: switched on with the gripper open, it reads a whole "
-                "motor turn off (arm_node/gripper.py). Hold the arm, stop ./lab.sh arm, switch the arm off, close "
-                "the gripper by hand, switch on, start again")
+                f"{CLOSED * 1000:.0f} to {OPEN * 1000:.0f} mm: a whole motor turn off, as when switched on with the "
+                "gripper open (arm_node/gripper.py). Hold the arm and restart ./lab.sh arm: it puts that right at "
+                "start; if it says it couldn't, read why there")
         goal = GripperCommand.Goal()
         goal.command.position = position
         res = await self.send(self.gripper, goal, GRIP_RESULT_S, "gripper goal")
