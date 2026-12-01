@@ -24,7 +24,7 @@ from calib_app import SIDES, Engine
 from cameras import ROOT
 
 PORT = 8082
-OPEN, CLOSED, GRIP_PIECE = 0.015, -0.01, -0.003    # as in arm_node.py
+OPEN, CLOSED, GRIP_PIECE = 0.019, -0.01, -0.003    # as in arm_node.py
 EMPTY_MARGIN = 0.0002                   # as in arm_node.py
 MAX_SPEED, AIR_SPEED, AIR_MM = 0.6, 0.25, 40.0
 TORQUE_SERVICE = "/dynamixel_hardware_interface/set_dxl_torque"

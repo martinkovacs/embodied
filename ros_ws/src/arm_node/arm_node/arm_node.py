@@ -21,7 +21,7 @@ from arm_node.kinematics import (GRASP_Z, HOME, LIFT, PLACE_Z, SHOW, jog, rest_m
                                  wake_moves)
 
 JOINTS = ["joint1", "joint2", "joint3", "joint4"]
-OPEN, CLOSED = 0.015, -0.01          # 0.019 is past what the lab gripper motor accepts: it ignored the command
+OPEN, CLOSED = 0.019, -0.01
 GRIP_PIECE = -0.003             # a pick closes to the piece, not to CLOSED: measure in the lab
 EMPTY_MARGIN = 0.0002           # closed this near GRIP_PIECE = nothing in the gripper (a held piece stops ~0.5 mm short)
 MAX_SPEED = 0.6                 # rad/s, for the joint that moves most
