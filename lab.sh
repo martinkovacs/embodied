@@ -47,8 +47,23 @@ no_venv() {  # run a ROS build with the system Python (3.10, with ROS's own modu
 # CMake keeps the Python it found in its cache: name it, so an earlier run from inside a venv doesn't stick
 SYSTEM_PY=(-DPython3_EXECUTABLE=/usr/bin/python3 -DPYTHON_EXECUTABLE=/usr/bin/python3)
 
+ros_python() {  # ROS's Python nodes (rosbridge, rosapi) start with "env python3": that has to be Humble's own 3.10.
+                # An activated venv/, or uv's python3 in ~/.local/bin, would run them with 3.13 and they die at start
+                # ("No module named 'rclpy._rclpy_pybind11'"): no rosbridge, so no GUI and no runner can reach the arm
+    local p=":$PATH:" v
+    for v in "${VIRTUAL_ENV:-}" "$PWD/venv"; do
+        if [ -n "$v" ]; then p=${p//:$v\/bin:/:}; fi
+    done
+    p=${p#:}
+    mkdir -p .ros_python
+    ln -sfn /usr/bin/python3 .ros_python/python3
+    export PATH="$PWD/.ros_python:${p%:}"
+    unset VIRTUAL_ENV PYTHONHOME
+}
+
 source_ros() {
     [ -f /opt/ros/humble/setup.bash ] || die "ROS 2 Humble isn't installed in /opt/ros/humble. Ask the lab staff."
+    ros_python
     set +u      # ROS's setup files read unset variables
     source /opt/ros/humble/setup.bash
     local w; w=$(omx_ws)
@@ -136,6 +151,12 @@ cmd_arm() {
         for _ in $(seq 40); do
             # timeout: without a controller manager the call itself waits 10 s
             if [ "$(timeout 5 ros2 control list_controllers 2>/dev/null | grep -v inactive | grep -c active)" -ge 3 ]; then
+                if ! pgrep -f rosbridge_websocket >/dev/null; then
+                    echo "ARM NOT READY: rosbridge died (see 'rosbridge_websocket' above), so robot_app.py and runner.py
+    can't reach the arm. 'No module named rclpy._rclpy_pybind11': a wrong Python ran it, report it. 'Address already
+    in use': an old session still holds port 9090: pgrep -af rosbridge, kill it, start again."
+                    exit 0
+                fi
                 echo "=========================================================="
                 echo " ARM SIDE READY. Leave this running, open a second terminal."
                 echo " The arm now rises slowly to its home pose: keep clear."

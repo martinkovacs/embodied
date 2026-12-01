@@ -22,3 +22,6 @@ synthetic/gui/
 
 # YOLO training pictures (yolo_capture.py): big
 yolo_data/
+
+# lab.sh: python3 -> /usr/bin/python3 for the ROS side
+.ros_python/
