@@ -21,7 +21,7 @@ from arm_node.kinematics import (GRASP_Z, HOME, LIFT, PLACE_Z, SHOW, jog, rest_m
                                  wake_moves)
 
 JOINTS = ["joint1", "joint2", "joint3", "joint4"]
-OPEN, CLOSED = 0.019, -0.01
+OPEN, CLOSED = 0.015, -0.01          # 0.019 is past what the lab gripper motor accepts: it ignored the command
 GRIP_PIECE = -0.003             # a pick closes to the piece, not to CLOSED: measure in the lab
 EMPTY_MARGIN = 0.0002           # closed this near GRIP_PIECE = nothing in the gripper (a held piece stops ~0.5 mm short)
 MAX_SPEED = 0.6                 # rad/s, for the joint that moves most
@@ -38,6 +38,10 @@ TORQUE_SERVICE = "/dynamixel_hardware_interface/set_dxl_torque"     # what ./lab
 TORQUE_ANSWER_S = 5.0           # the torque service answers this fast
 HOLD_RAD = 0.05                 # torque_on: the limp arm may drift this much during the hold, no more
 TORQUE_SETTLE_S = 0.5           # torque_on: after torque on, wait this long, then check that nothing jumped
+
+
+class GripperStuck(RuntimeError):
+    pass
 
 
 def trajectory(q_from, points, speed=MAX_SPEED):
@@ -228,7 +232,11 @@ class ArmNode(Node):
                     await self.move(ascent)                     # clear the piece level before failing
                     raise RuntimeError("gripper closed on nothing: missed the piece")
             else:
-                await self.grip(OPEN)
+                try:
+                    await self.grip(OPEN)
+                except GripperStuck:
+                    await self.move(ascent)     # still holding the piece: up with it before failing
+                    raise
             await self.move(ascent)
             self.op_xy = None
         else:
@@ -307,7 +315,15 @@ class ArmNode(Node):
     async def grip(self, position):
         goal = GripperCommand.Goal()
         goal.command.position = position
-        return await self.send(self.gripper, goal, GRIP_RESULT_S, "gripper goal")
+        res = await self.send(self.gripper, goal, GRIP_RESULT_S, "gripper goal")
+        # opening must really open: the controller also ends a goal whose fingers never moved (stalled), and
+        # without this check that came back as "done". Closing may stall on a piece, so it isn't checked here.
+        r = res.result
+        if position >= OPEN and (res.status != GoalStatus.STATUS_SUCCEEDED or not r.reached_goal):
+            raise GripperStuck(f"the gripper didn't open: it stopped at {r.position * 1000:.0f} mm, wanted "
+                               f"{position * 1000:.0f} mm{' (stalled)' if r.stalled else ''}. Gripper motor (ID 15) "
+                               f"LED blinking? Overload: hold the arm, power off and on, restart ./lab.sh arm")
+        return res
 
     async def send(self, client, goal, result_timeout, what):
         if self.stopped:

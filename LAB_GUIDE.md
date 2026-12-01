@@ -256,7 +256,7 @@ not be 0. Overlapping zones are refused. The Auto tab uses the zones as shown, s
 **The gripper: measure `GRIP_PIECE` once, before the first real Auto run (about a minute).**
 
 `GRIP_PIECE` is not the finger gap. It is the gripper *joint* position a pick closes to: −0.010 is fully closed,
-0.019 fully open. On a pick the fingers close towards it and stop on the piece. Two things depend on it:
+0.015 open (the arm_node `OPEN`: the lab gripper motor ignores its full 0.019). On a pick the fingers close towards it and stop on the piece. Two things depend on it:
 
 - How hard the gripper squeezes. The further `GRIP_PIECE` is below where the fingers touch the piece, the harder the
   motor pushes. Too far below and the motor fights the piece and can overheat.
