@@ -275,9 +275,9 @@ either way.
   and then stops before the question. If the "touching the piece" value is that close, every real pick fails with
   "closed on nothing".
 
-From the ROBOTIS spec (20–75 mm stroke) the fingers should touch a 35 mm piece at about −0.0025. The code's default
-−0.003 is 0.5 mm below that, a light grip; a held piece then ends 0.3 mm clear of the empty line. Soft finger
-pads move the touch value by a millimetre or two, so measure:
+The lab gripper runs on its own measured range (*The lab gripper* above), so ROBOTIS' numbers don't say where its
+fingers touch a piece: the default −0.003 came from them, and with the lab range a held piece read at or below the
+empty line ("closed on nothing" after a good pick). Measure the touch value:
 
 1. Arm powered, `./lab.sh arm` running (T1), `robot_app.py` open (T2), **Robot** tab, Air off.
 2. **Open gripper**. Hold a piece upright between the fingers, then **Close gripper**. Wait 2 seconds and write

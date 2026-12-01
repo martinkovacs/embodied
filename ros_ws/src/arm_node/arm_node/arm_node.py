@@ -75,6 +75,7 @@ class ArmNode(Node):
         self.q_at = None                # time.monotonic() when the last valid q came in
         self.grip_at = None             # the gripper joint, m, from /joint_states
         self.table_z = 0.0              # z of the table surface at the last pick/place spot
+        self.table_known = False        # no pick/place/hover yet: table_z is a guess, the approach checks its own
         self.op_xy = None               # (x, y) of the running (or last interrupted) pick/place: the lift home
         self.goal = None                # running controller goal, cancelled by stop
         self.sending = None             # the goal request in flight, while its acceptance is awaited
@@ -214,7 +215,8 @@ class ArmNode(Node):
                 raise ValueError("hover needs z (table surface height at (x, y) in the robot frame, mm)")
             table_z = float(cmd["z"])
             q = vertical(float(cmd["x"]), float(cmd["y"]), table_z + GRASP_Z + LIFT, table_z + GRASP_Z)[0]   # the pick's own tilt
-            visit_z, self.table_z = max(self.table_z, table_z), table_z
+            visit_z = max(self.table_z, table_z) if self.table_known else table_z
+            self.table_z, self.table_known = table_z, True
             await self.travel(q, visit_z)
         elif op in ("pick", "place"):
             if cmd.get("z") is None:        # the table height varies over the layout: assuming 0 would dig in
@@ -224,8 +226,10 @@ class ArmNode(Node):
             # descent and ascent solved before anything moves, so an unreachable spot fails cleanly
             up_z, down_z = table_z + GRASP_Z + LIFT, table_z + (GRASP_Z if op == "pick" else PLACE_Z) + (AIR_MM if air else 0)
             descent, ascent = vertical(x, y, up_z, down_z), vertical(x, y, down_z, up_z)
-            visit_z = max(self.table_z, table_z)    # the approach must clear both tables (the runner checks the max)
-            self.op_xy, self.table_z = (x, y), table_z  # remembered for the recovery lift of an interrupted op
+            # the approach must clear both tables (the runner checks the max). Before the first op the last table is
+            # unknown: its 0.0 guess sits 33 mm above the lab table, and would refuse every first pick
+            visit_z = max(self.table_z, table_z) if self.table_known else table_z
+            self.op_xy, self.table_z, self.table_known = (x, y), table_z, True  # for the recovery lift of an interrupted op
             await self.travel(descent[0], visit_z)  # approach is a checked travel move; descent/ascent is not
             if op == "pick":
                 await self.grip(OPEN)       # only now: a still-held piece isn't dropped from the approach height

@@ -170,7 +170,7 @@ class SimLink:
         self.lock = threading.Lock()
         self.q, self.grip = list(HOME), OPEN
         self.busy, self.stopping = False, threading.Event()
-        self.table_z, self.op_xy = 0.0, None
+        self.table_z, self.op_xy, self.table_known = 0.0, None, False    # as arm_node
 
     def start(self):
         pass
@@ -235,15 +235,16 @@ class SimLink:
         x, y, z = float(cmd["x"]), float(cmd["y"]), float(cmd["z"])
         if op == "hover":
             target = vertical(x, y, z + GRASP_Z + LIFT, z + GRASP_Z)[0]
-            visit, self.table_z = max(self.table_z, z), z
+            visit = max(self.table_z, z) if self.table_known else z
+            self.table_z, self.table_known = z, True
             return self._moves(travel_moves(q, target, visit, self.op_xy), speed)
         if op not in ("pick", "place"):
             raise ValueError(f"unknown op {op!r}")
         up = z + GRASP_Z + LIFT
         down = z + (GRASP_Z if op == "pick" else PLACE_Z) + (AIR_MM if air else 0)
         descent, ascent = vertical(x, y, up, down), vertical(x, y, down, up)
-        visit = max(self.table_z, z)
-        self.op_xy, self.table_z = (x, y), z
+        visit = max(self.table_z, z) if self.table_known else z
+        self.op_xy, self.table_z, self.table_known = (x, y), z, True
         self._moves(travel_moves(q, descent[0], visit, self.op_xy), speed)
         if op == "pick":
             self._grip(OPEN)
@@ -885,7 +886,7 @@ def robot_panel(E: Engine, R: Robot, A: auto_sort.Auto):
                 t = R.to_table(tip)
                 lines.append(f"            table ({t[0]:.0f}, {t[1]:.0f}), {t[2]:.0f} mm over it")
         if grip is not None:
-            lines.append(f"gripper: {'open' if grip > 0.01 else 'closed' if grip < 0 else 'part open'} ({grip * 1000:.0f} mm)")
+            lines.append(f"gripper: {'open' if grip > 0.01 else 'closed' if grip < 0 else 'part open'} ({grip * 1000:.1f} mm)")
         lines.append(f"running: {R.busy}" if R.busy else "idle")
         lines.append(f"last: {R.last}")
         return "\n".join(lines)
